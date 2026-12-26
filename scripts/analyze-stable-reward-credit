@@ -1,0 +1,1343 @@
+#!/usr/bin/env python3
+"""Audit observed terminal scores and within-rollout PPO credit without loading models."""
+
+import argparse
+from bisect import bisect_right
+from collections import defaultdict
+from contextlib import closing
+from dataclasses import dataclass, field
+from gzip import open as gzip_open
+from hashlib import sha256
+from io import BytesIO
+import json
+from math import ceil, cos, exp, expm1, fsum, inf, isclose, isfinite, pi, remainder, sin, sqrt
+from pathlib import Path
+import re
+import sqlite3
+from statistics import fmean, median
+import struct
+from zipfile import ZipFile
+
+import numpy as np
+
+from neuroflight.training.checkpoints import verify_fork_checkpoint
+
+
+TRACE_NAME = re.compile(r"(\d{8})-(\d{12})-(\d{12})\.jsonl\.gz")
+TIMING_FIELDS = ("first_stable_start", "first_stable_confirmation", "tail_stable_start")
+POSITION_FIELDS = ("position_rmse_m", "steady_state_error_m", "overshoot_m", "tail_stable_s")
+METRIC_FIELDS = ("approx_kl", "clip_fraction", "std", "explained_variance", "value_loss", "policy_gradient_loss")
+LIKELIHOOD_FIELDS = ("exploration_same_shape_frozen_ratio_error_max", "exploration_frozen_ratio_error_max",
+                     "exploration_frozen_logprob_error_max")
+SCALE_FIELDS = ("exploration_sampled_scale_min", "exploration_sampled_scale_max", "exploration_sampled_at_floor")
+SCHEDULE_VERSION = "episode-gaussian-linear-v1"
+ANGULAR_SHAPING_VERSION = "near-target-transverse-rate-v1"
+LATE_ANGULAR_SHAPING_VERSION = "near-target-late-transverse-rate-v1"
+LATE_ANGULAR_PHASES = ("zero", "ramp", "full")
+ANGULAR_SHAPING_FIELDS = ("research_position_error_m", "research_angular_rate_xy_rad_s", "research_angular_cost",
+                          "research_learning_reward")
+IMPULSE_ARMS = ("impulse_only", "impulse_and_bonuses")
+IMPULSE_DIRECTIONS = ("+x", "-x", "+y", "-y")
+IMPULSE_SPECIFICATION = {
+    "version": "horizontal-recovery-impulse-v1",
+    "probability": .5,
+    "earliest_decision": 200,
+    "latest_decision": 275,
+    "min_delta_v_m_s": .02,
+    "max_delta_v_m_s": .035,
+    "directions": [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]],
+}
+LATERAL_IMPULSE_ARMS = ("lateral_only", "lateral_and_bonuses")
+LATERAL_IMPULSE_SPECIFICATION = {
+    "version": "lateral-recovery-impulse-v1",
+    "probability": .75,
+    "earliest_decision": 230,
+    "latest_decision": 248,
+    "min_delta_v_m_s": .025,
+    "max_delta_v_m_s": .035,
+    "axis": "target_heading_lateral",
+}
+IMPULSE_FLAG = "research_impulse_applied"
+IMPULSE_VECTOR_FIELDS = ("research_impulse_delta_world_m_s", "research_impulse_velocity_before_world_m_s",
+                         "research_impulse_velocity_after_world_m_s")
+TARGET_FRAME_ARMS = ("target_frame_only", "target_frame_and_bonuses")
+TARGET_FRAME_SPECIFICATION = {"version": "target-yaw-fixed-frame-v1", "anchor_yaw_rad": .24}
+TARGET_FRAME_FIELDS = ("research_target_yaw_rad", "research_world_observation", "research_policy_observation")
+TARGET_FRAME_DECISIONS = (1, 250)
+FEEDBACK_TAPER_ARMS = ("undiscounted_only", "undiscounted_and_bonuses")
+FEEDBACK_TAPER_SPECIFICATION = {"version": "state-feedback-taper-v1", "min_gain": .65,
+                                "position_m": [.01, .03], "speed_m_s": [.02, .05]}
+FEEDBACK_TAPER_FIELDS = ("research_framed_observation", "research_state_feedback_gain")
+FEEDBACK_TAPER_DENSE_FIELDS = ("research_feedback_body_rate_rad_s", "research_feedback_gain_after_step",
+                              "research_feedback_position_norm_m", "research_feedback_speed_norm_m_s")
+FEEDBACK_TAPER_HYPERPARAMETERS = {"learning_rate": 3e-6, "n_steps": 1024, "gae_lambda": 1.0}
+SPLIT_CREDIT_ARMS = ("split_credit_only", "split_credit_and_bonuses")
+SPLIT_CREDIT_SPECIFICATION = {"version": "finite-horizon-split-bonus-v1", "phase_bin_steps": 25,
+                              "sample_stride_steps": 5, "prior_count": 5}
+UNDISCOUNTED_CREDIT_SPECIFICATION = {**SPLIT_CREDIT_SPECIFICATION,
+                                     "version": "finite-horizon-split-bonus-undiscounted-v1", "bonus_gamma": 1.0}
+SPLIT_CREDIT_METRICS = ("split_bonus_fit_episodes_before_rollout", "split_bonus_paid_total",
+                        "split_bonus_advantage_mean_abs", "split_bonus_rollout_bootstrap")
+PPO_PAYLOADS = ("policy.pth", "policy.optimizer.pth", "pytorch_variables.pth")
+FLOAT32_MAX = float(np.finfo(np.float32).max)
+
+
+def official_ending(episode, row):
+    final = episode is not None and row["decision_step"] == episode["length"]
+    terminated = final and not episode["completed_horizon"]
+    truncated = final and episode["completed_horizon"]
+    components = row["components"]
+    if components["baseline"] != int(not terminated) or not isclose(
+        row["reward"], fsum(components.values()), abs_tol=1e-12, rel_tol=1e-12,
+    ):
+        raise ValueError(f"Official scoring or ending disagrees with the research trace at step {row['step']}.")
+    return terminated, truncated
+
+
+def checkpoint(path, config, reference, configuration_sha, model_sha):
+    checkpoint = verify_fork_checkpoint(path, config, Path(reference).name)
+    if (checkpoint["path"], checkpoint["configuration_sha256"], checkpoint["model_sha256"]) != (
+        reference, configuration_sha, model_sha,
+    ):
+        raise ValueError(f"Checkpoint provenance mismatch for {path.name}.")
+    manifest = path / reference / "manifest.json"
+    return {**{key: checkpoint[key] for key in ("path", "step", "updates", "configuration_sha256", "model_sha256")},
+            "manifest_sha256": sha256(manifest.read_bytes()).hexdigest()}
+
+
+@dataclass
+class TraceEpisode:
+    start: int
+    length: int
+    decision: int = 0
+    tail: int = 0
+    confirmed: int | None = None
+    total: float = 0.0
+    scores: tuple[float, float] = (0.0, 0.0)
+
+    def step(self, row, hold):
+        self.decision += 1
+        if row["decision_step"] != self.decision or row["step"] != self.start + self.decision:
+            raise ValueError("A completed episode is missing decision steps or contains duplicate steps.")
+        components = row["components"]
+        bonuses = components["early_arrival"], components["sustained_hover"]
+        if self.decision == self.length:
+            self.scores = bonuses
+        elif any(bonuses):
+            raise ValueError("A bonus was issued before the final episode step.")
+        self.total += row["reward"]
+        passed = row["all_stability_conditions_met"] and not components["failure"]
+        self.tail = self.tail + 1 if passed else 0
+        if self.confirmed is None and self.tail == hold:
+            self.confirmed = self.decision
+
+
+@dataclass
+class ScheduleBatch:
+    counts: dict = field(default_factory=lambda: dict.fromkeys(("initial", "ramp", "floor"), 0))
+    scale_min: float = inf
+    scale_max: float = -inf
+    log_probability_min: float = inf
+    log_probability_max: float = -inf
+
+    def add(self, phase, scale, log_probability):
+        self.counts[phase] += 1
+        self.scale_min = min(self.scale_min, scale)
+        self.scale_max = max(self.scale_max, scale)
+        self.log_probability_min = min(self.log_probability_min, log_probability)
+        self.log_probability_max = max(self.log_probability_max, log_probability)
+
+
+class ScheduleTrace:
+    def __init__(self, schedule, horizon, rollout, attempts):
+        self.start_step = schedule["start_step"]
+        self.end_step = schedule["end_step"]
+        self.floor = schedule["end_multiplier"]
+        if (schedule["version"] != SCHEDULE_VERSION or type(self.start_step) is not int
+                or type(self.end_step) is not int or not 0 <= self.start_step < self.end_step < horizon
+                or not 0.0 < self.floor < 1.0):
+            raise ValueError("Invalid scheduled exploration contract.")
+        self.horizon, self.rollout, self.attempts = horizon, rollout, attempts
+        self.last_step = attempts.copy()
+        self.last_episode = {}
+        self.batches = defaultdict(ScheduleBatch)
+
+    def step(self, attempt, row):
+        step = row["step"]
+        phase, scale, logp = (row[key] for key in ("exploration_episode_step", "exploration_std_multiplier",
+                                                   "exploration_old_log_probability"))
+        if (type(phase) is not int or phase != row["decision_step"] - 1 or not 0 <= phase < self.horizon
+                or step != self.last_step[attempt] + 1 or not isfinite(logp)):
+            raise ValueError(f"Invalid scheduled transition boundary or likelihood at attempt {attempt}, step {step}.")
+        episode = row["episode_index"]
+        previous_episode, previous_phase = self.last_episode.get(attempt, (None, None))
+        expected_phase = previous_phase + 1 if previous_episode == episode else 0
+        if phase != expected_phase:
+            raise ValueError(f"Scheduled exploration phase did not follow the episode at step {step}.")
+        progress = min(1.0, max(0.0, (phase - self.start_step) / (self.end_step - self.start_step)))
+        exact_scale = 1.0 - (1.0 - self.floor) * progress
+        expected_scale = struct.unpack("<f", struct.pack("<f", exact_scale))[0]
+        if scale != expected_scale:
+            raise ValueError(f"Scheduled exploration multiplier does not match float32 interpolation at step {step}.")
+        self.last_step[attempt] = step
+        self.last_episode[attempt] = (episode, phase)
+        kind = "initial" if phase <= self.start_step else "floor" if phase >= self.end_step else "ramp"
+        base = self.attempts[attempt]
+        batch_end = base + ((step - base - 1) // self.rollout + 1) * self.rollout
+        self.batches[(attempt, batch_end)].add(kind, scale, logp)
+
+    def reconcile(self, updates):
+        series = {}
+        for name in (*LIKELIHOOD_FIELDS, *SCALE_FIELDS):
+            points = updates[name]
+            keyed = {(point["attempt_id"], point["step"]): point["value"] for point in points}
+            if len(keyed) != len(points) or keyed.keys() != self.batches.keys():
+                raise ValueError(f"Missing, duplicate, or unexpected exploration audit metric: {name}.")
+            series[name] = keyed
+
+        phases = dict.fromkeys(("initial", "ramp", "floor"), 0)
+        for key, summary in self.batches.items():
+            if sum(summary.counts.values()) != self.rollout:
+                raise ValueError(f"Scheduled rollout has incomplete sampled steps: {key}.")
+            expected_metrics = (summary.scale_min, summary.scale_max, summary.counts["floor"] / self.rollout)
+            if any(series[name][key] != expected for name, expected in zip(SCALE_FIELDS, expected_metrics, strict=True)):
+                raise ValueError(f"Logged rollout scales disagree with the persisted action trace: {key}.")
+            errors = [series[name][key] for name in LIKELIHOOD_FIELDS]
+            if any(not isfinite(error) or error < 0 for error in errors) or errors[0] > 2e-5:
+                raise ValueError(f"Invalid frozen-policy replay error in rollout {key}.")
+            for phase, count in summary.counts.items():
+                phases[phase] += count
+        return {
+            "verified_transitions": sum(phases.values()), "verified_rollouts": len(self.batches),
+            "phase_counts": phases,
+            "old_log_probability_min": min(batch.log_probability_min for batch in self.batches.values()),
+            "old_log_probability_max": max(batch.log_probability_max for batch in self.batches.values()),
+            "maximum_logged_errors": {name: max(series[name].values()) for name in LIKELIHOOD_FIELDS},
+            "error_method": "Collector recomputes likelihood with frozen policy on matching collection shapes and "
+                            "PPO minibatch shapes. This offline script checks the stored metrics and validates "
+                            "every transition's recorded episode phase, noise multiplier and finite old likelihood.",
+        }
+
+
+class AngularShapingTrace:
+    """Independently rederive the research reward from the logged simulation state."""
+
+    def __init__(self, specification, episodes, position_weight, angular_weight, horizon):
+        self.specification = specification
+        fields = ("beta", "rate_threshold_rad_s", "rate_scale_rad_s", "full_within_m", "fade_to_m")
+        if not isinstance(specification, dict):
+            raise ValueError("Invalid research angular shaping contract.")
+        version = specification.get("version")
+        self.late = version == LATE_ANGULAR_SHAPING_VERSION
+        phase_fields = ("zero_through_step", "full_from_step") if self.late else ()
+        if (specification.keys() != {"version", *fields, *phase_fields}
+                or version not in (ANGULAR_SHAPING_VERSION, LATE_ANGULAR_SHAPING_VERSION)
+                or any(type(specification[name]) not in (int, float) or not isfinite(specification[name])
+                       for name in fields)):
+            raise ValueError("Invalid research angular shaping contract.")
+        if self.late:
+            self.zero_through, self.full_from = (specification[name] for name in phase_fields)
+            if (any(type(specification[name]) is not int for name in phase_fields)
+                    or (self.zero_through, self.full_from) != (250, 300) or self.full_from >= horizon):
+                raise ValueError("Invalid research angular shaping phase boundaries.")
+            self.phase_counts = dict.fromkeys(LATE_ANGULAR_PHASES, 0)
+            self.positive_phase_counts = dict.fromkeys(LATE_ANGULAR_PHASES, 0)
+        self.beta, self.threshold, self.scale, self.full, self.fade = (specification[name] for name in fields)
+        if (self.beta <= 0 or self.threshold < 0 or self.scale <= 0 or not 0 <= self.full < self.fade
+                or not 0 < position_weight or not 0 < angular_weight):
+            raise ValueError("Invalid research angular shaping magnitudes or underlying scoring weights.")
+        self.episodes, self.position_weight, self.angular_weight = episodes, position_weight, angular_weight
+        self.transitions = 0
+        self.costs = []
+        self.episode_costs = defaultdict(list)
+        self.position_counts = dict.fromkeys(("full", "taper", "outside"), 0)
+        self.terminated_steps = 0
+        self.truncated_steps = 0
+        self.truncated_steps_with_cost = 0
+
+    def step(self, attempt, row):
+        distance, rate, cost, learning = (row[name] for name in ANGULAR_SHAPING_FIELDS)
+        if any(type(value) not in (int, float) or not isfinite(value) for value in (distance, rate, cost, learning)):
+            raise ValueError(f"Invalid research angular sample at step {row['step']}.")
+        if min(distance, rate, cost) < 0 or cost > self.beta:
+            raise ValueError(f"Research angular sample is outside its allowed range at step {row['step']}.")
+
+        key = attempt, row["episode_index"]
+        terminated, truncated = official_ending(self.episodes.get(key), row)
+
+        expected = 0.0
+        phase = None
+        time_weight = 1.0
+        if self.late:
+            elapsed = row["decision_step"] - 1
+            progress = min(1.0, max(0.0, (elapsed - self.zero_through) / (self.full_from - self.zero_through)))
+            time_weight = progress ** 2 * (3 - 2 * progress)
+            phase = "zero" if elapsed <= self.zero_through else "full" if elapsed >= self.full_from else "ramp"
+        if not terminated:
+            angular_sq = row["costs"]["angular_velocity"] / self.angular_weight
+            if (not isclose(distance ** 2 * self.position_weight, row["costs"]["position"], abs_tol=1e-12)
+                    or rate ** 2 > angular_sq + max(1e-15, angular_sq * 1e-7)):
+                raise ValueError(f"Research inputs disagree with official physics costs at step {row['step']}.")
+            t = min(1.0, max(0.0, (distance - self.full) / (self.fade - self.full)))
+            attenuation = (1 - t) ** 2 * (1 + 2 * t)
+            excess = max(rate - self.threshold, 0.0) / self.scale
+            expected = self.beta * attenuation * -expm1(-excess ** 2) * time_weight
+        if ((phase == "zero" and cost != 0.0)
+                or not isclose(cost, expected, abs_tol=1e-12, rel_tol=1e-10)
+                or not isclose(learning, row["reward"] - expected, abs_tol=1e-12, rel_tol=1e-12)):
+            raise ValueError(f"Research shaping cost or learning reward is incorrect at step {row['step']}.")
+
+        self.transitions += 1
+        self.terminated_steps += int(terminated)
+        self.truncated_steps += int(truncated)
+        self.truncated_steps_with_cost += int(truncated and cost > 0)
+        zone = "full" if distance <= self.full else "outside" if distance >= self.fade else "taper"
+        self.position_counts[zone] += 1
+        if phase is not None:
+            self.phase_counts[phase] += 1
+            self.positive_phase_counts[phase] += int(cost > 0)
+        if cost > 0:
+            self.costs.append(cost)
+            self.episode_costs[key].append(cost)
+
+    def summarize(self):
+        accumulations = {key: fsum(self.episode_costs.get(key, ())) for key in self.episodes}
+        for key, cost in accumulations.items():
+            episode = self.episodes[key]
+            if (not isclose(episode["research_angular_cost_sum"], cost, abs_tol=1e-12, rel_tol=1e-12)
+                    or not isclose(episode["research_learning_return"], episode["return"] - cost,
+                                   abs_tol=1e-12, rel_tol=1e-12)):
+                raise ValueError(f"Research episode totals disagree with the persisted trace: {key}.")
+        result = {
+            "specification": self.specification, "verified_transitions": self.transitions,
+            "zone_counts": self.position_counts, "positive_cost_transitions": len(self.costs),
+            "positive_step_cost": distribution(self.costs), "total_cost": fsum(self.costs),
+            "unfinished_episode_cost": fsum(fsum(values) for key, values in self.episode_costs.items()
+                                           if key not in self.episodes),
+            "verified_physical_termination_steps": self.terminated_steps,
+            "verified_time_limit_steps": self.truncated_steps,
+            "time_limit_steps_with_cost": self.truncated_steps_with_cost,
+            "completed_episode_cost": distribution(list(accumulations.values())),
+        }
+        for label, success in (("success", True), ("failure", False)):
+            values = [value for key, value in accumulations.items() if self.episodes[key]["task_success"] is success]
+            result[f"{label}_episode_cost"] = distribution(values)
+        if self.late:
+            result.update(phase_step_basis="decision_step - 1", phase_counts=self.phase_counts,
+                          positive_cost_phase_counts=self.positive_phase_counts)
+        return result
+
+
+class ImpulseTrainingTrace:
+    """Replay the episode-local RNG and verify the recorded PyBullet velocity change."""
+
+    expected_specification = IMPULSE_SPECIFICATION
+    directions = IMPULSE_DIRECTIONS
+    seed_salt = 0x4E464952
+
+    def __init__(self, specification, seed, episodes, linear_velocity_weight, horizon):
+        if (specification != self.expected_specification or type(seed) is not int or seed < 0
+                or horizon <= specification["latest_decision"]
+                or not isfinite(linear_velocity_weight) or linear_velocity_weight <= 0):
+            raise ValueError("Invalid research training impulse contract.")
+        self.specification, self.seed, self.episodes = specification, seed, episodes
+        self.linear_velocity_weight = linear_velocity_weight
+        self.schedules = {}
+        self.applied = {}
+        self.transitions = 0
+
+    def schedule(self, key):
+        if key not in self.schedules:
+            spec = self.specification
+            rng = np.random.Generator(np.random.PCG64(np.random.SeedSequence([self.seed, key[1], self.seed_salt])))
+            impulse = None
+            if rng.random() < spec["probability"]:
+                decision = int(rng.integers(spec["earliest_decision"], spec["latest_decision"] + 1))
+                direction = int(rng.integers(len(self.directions)))
+                magnitude = float(rng.uniform(spec["min_delta_v_m_s"], spec["max_delta_v_m_s"]))
+                impulse = decision, direction, magnitude
+            self.schedules[key] = impulse
+        return self.schedules[key]
+
+    def expected_delta(self, key, direction, magnitude):
+        return [component * magnitude for component in self.specification["directions"][direction]]
+
+    def event_metadata(self, key, delta):
+        return {}
+
+    def step(self, attempt, row):
+        step, index, decision = (row[key] for key in ("step", "episode_index", "decision_step"))
+        if type(index) is not int or index < 1:
+            raise ValueError(f"Invalid research training impulse episode at step {step}.")
+        key = attempt, index
+        terminated, truncated = official_ending(self.episodes.get(key), row)
+        scheduled = self.schedule(key)
+        expected = scheduled is not None and decision == scheduled[0] and not (terminated or truncated)
+        applied = row.get(IMPULSE_FLAG)
+        vector_fields = {name for name in IMPULSE_VECTOR_FIELDS if name in row}
+        if (type(applied) is not bool or applied != expected
+                or vector_fields != (set(IMPULSE_VECTOR_FIELDS) if applied else set())
+                or (applied and key in self.applied)):
+            raise ValueError(f"Research training impulse does not match the scheduled nonterminal decision at step {step}.")
+        self.transitions += 1
+        if not applied:
+            return
+
+        delta, before, after = (row[name] for name in IMPULSE_VECTOR_FIELDS)
+        if any(not isinstance(vector, list) or len(vector) != 3 or
+               any(type(value) not in (int, float) or not isfinite(value) for value in vector)
+               for vector in (delta, before, after)):
+            raise ValueError(f"Invalid research training impulse velocity vector at step {step}.")
+        _, direction, magnitude = scheduled
+        exact = self.expected_delta(key, direction, magnitude)
+        if delta != exact or not all(a == b + d for a, b, d in zip(after, before, delta, strict=True)):
+            raise ValueError(f"Research training impulse is not the expected horizontal velocity change at step {step}.")
+
+        components, costs = row["components"], row["costs"]
+        expected_cost = self.linear_velocity_weight * fsum(value ** 2 for value in before)
+        base = exp(-fsum(costs.values()))
+        unbonused = row["reward"] - fsum(components[name] for name in ("yaw", "early_arrival", "sustained_hover"))
+        if (components["failure"] or components["early_arrival"] or components["sustained_hover"]
+                or not isclose(expected_cost, costs["linear_velocity"], rel_tol=1e-12, abs_tol=1e-14)
+                or not isclose(base, unbonused, rel_tol=1e-12, abs_tol=1e-12)):
+            raise ValueError(f"The impulse step's official score disagrees with pre-impulse physics at step {step}.")
+        self.applied[key] = {"attempt_id": attempt, "episode_index": index, "step": step,
+                             "decision_step": decision, "direction": self.directions[direction],
+                             "magnitude_m_s": magnitude, **self.event_metadata(key, delta)}
+
+    def summarize(self):
+        cohorts = {}
+        for key, episode in self.episodes.items():
+            applied = key in self.applied
+            if key not in self.schedules or episode.get(IMPULSE_FLAG) is not applied:
+                raise ValueError(f"A completed episode disagrees with its recorded training impulse exposure: {key}.")
+        for label, received in (("received_impulse", True), ("no_impulse", False)):
+            group = [episode for key, episode in self.episodes.items() if (key in self.applied) == received]
+            successes = sum(episode["task_success"] for episode in group)
+            cohorts[label] = {"completed_episodes": len(group), "strict_successes": successes,
+                              "strict_success_rate": successes / len(group) if group else None}
+        events = list(self.applied.values())
+        scheduled_count = sum(value is not None for value in self.schedules.values())
+        scheduled_but_ended = sum(self.schedules[key] is not None and key not in self.applied for key in self.episodes)
+        return {
+            "specification": self.specification, "train_seed": self.seed,
+            "verified_transitions": self.transitions, "episodes_with_observed_decisions": len(self.schedules),
+            "scheduled_impulses": scheduled_count, "applied_impulses": len(events),
+            "scheduled_but_episode_ended": scheduled_but_ended,
+            "scheduled_in_unfinished_episodes_not_yet_applied": scheduled_count - scheduled_but_ended - len(events),
+            "direction_counts": {axis: sum(event["direction"] == axis for event in events) for axis in self.directions},
+            "decision_steps": distribution([event["decision_step"] for event in events]),
+            "magnitude_m_s": distribution([event["magnitude_m_s"] for event in events]),
+            "strict_training_success_by_exposure": cohorts,
+            "applied_events": events,
+        }
+
+
+class LateralImpulseTrainingTrace(ImpulseTrainingTrace):
+    """Verify each signed target-heading disturbance against its frozen reset yaw."""
+
+    expected_specification = LATERAL_IMPULSE_SPECIFICATION
+    directions = ("negative_lateral", "positive_lateral")
+    seed_salt = 0x4E464C49
+
+    def __init__(self, specification, seed, episodes, linear_velocity_weight, horizon, targets):
+        super().__init__(specification, seed, episodes, linear_velocity_weight, horizon)
+        self.targets = targets
+
+    def schedule(self, key):
+        yaw = self.targets.get(key)
+        if type(yaw) not in (float, int) or not -pi <= yaw < pi:
+            raise ValueError(f"Invalid or unavailable target yaw for lateral training impulse in episode {key}.")
+        return super().schedule(key)
+
+    def expected_delta(self, key, direction, magnitude):
+        yaw = self.targets[key]
+        signed_magnitude = (2 * direction - 1) * magnitude
+        return [-signed_magnitude * sin(yaw), signed_magnitude * cos(yaw), 0.0]
+
+    def event_metadata(self, key, delta):
+        return {"target_yaw_rad": self.targets[key], "delta_world_m_s": delta}
+
+    def summarize(self):
+        schedules = []
+        for (attempt, episode_index), impulse in sorted(self.schedules.items()):
+            key = attempt, episode_index
+            exposure = None
+            if impulse is not None:
+                decision, direction, magnitude = impulse
+                exposure = {"decision_step": decision, "direction": self.directions[direction],
+                            "magnitude_m_s": magnitude, **self.event_metadata(
+                                key, self.expected_delta(key, direction, magnitude),
+                            )}
+            schedules.append({"attempt_id": attempt, "episode_index": episode_index, "scheduled": exposure})
+        return {**super().summarize(), "verified_episode_schedules": schedules}
+
+
+class TargetFrameTrace:
+    """Independently reconstruct sparse pre-action samples from their world-frame inputs."""
+
+    def __init__(self, specification, episodes, targets):
+        self.specification = specification
+        self.episodes = episodes
+        self.targets = targets
+        self.counts = dict.fromkeys(("reset", "decision_250", "ending"), 0)
+        self.observations = 0
+        self.expected = 0
+        self.maximum_error = 0.0
+
+    def step(self, attempt, row):
+        key = attempt, row["episode_index"]
+        decision, step = row["decision_step"], row["step"]
+        terminated, truncated = official_ending(self.episodes.get(key), row)
+        boundary = terminated or truncated
+        expected = decision in TARGET_FRAME_DECISIONS or boundary
+        self.expected += expected
+        observed = {name for name in TARGET_FRAME_FIELDS if name in row}
+        if not observed:
+            return
+        if not expected or observed != set(TARGET_FRAME_FIELDS):
+            raise ValueError(f"Unexpected or incomplete target frame observation at step {step}.")
+
+        yaw, world, policy = (row[name] for name in TARGET_FRAME_FIELDS)
+        if (type(yaw) not in (float, int) or not -pi <= yaw < pi or yaw != self.targets.get(key)
+                or any(not isinstance(vector, list) or len(vector) != 19
+                       or any(type(value) not in (float, int) or not isfinite(value) for value in vector)
+                       for vector in (world, policy))):
+            raise ValueError(f"Invalid target frame observation or frozen episode yaw at step {step}.")
+        if world[2] != policy[2] or world[9] != policy[9] or world[10:] != policy[10:]:
+            raise ValueError(f"The target frame changed vertical, body or relative-heading inputs at step {step}.")
+
+        angle = remainder(self.specification["anchor_yaw_rad"] - yaw, 2 * pi)
+        rotation = complex(cos(angle), sin(angle))
+        expected_xy = [complex(*world[start:start + 2]) * rotation for start in (0, 7)]
+        expected_attitude = np.asarray(world[3:7])
+        if angle:
+            q_vector, q_scalar = expected_attitude[:3], expected_attitude[3]
+            r_vector, r_scalar = np.array((0.0, 0.0, sin(angle / 2))), cos(angle / 2)
+            vector = r_scalar * q_vector + q_scalar * r_vector + np.cross(r_vector, q_vector)
+            scalar = r_scalar * q_scalar - np.dot(r_vector, q_vector)
+            expected_attitude = np.r_[vector, scalar]
+            norm = np.linalg.norm(expected_attitude)
+            if not norm:
+                raise ValueError(f"Zero world attitude quaternion at step {step}.")
+            expected_attitude /= norm
+            if next(value for value in (expected_attitude[3], *expected_attitude[:3]) if value != 0.0) < 0:
+                expected_attitude *= -1
+        expected_values = [expected_xy[0].real, expected_xy[0].imag, *expected_attitude,
+                           expected_xy[1].real, expected_xy[1].imag]
+        actual_values = policy[0:2] + policy[3:9]
+        expected_float = np.asarray(expected_values, dtype=np.float32)
+        if not np.allclose(actual_values, expected_float, rtol=1e-7, atol=1e-8):
+            raise ValueError(f"Target frame rotation disagrees with the stored policy observation at step {step}.")
+
+        self.maximum_error = max(self.maximum_error, float(np.max(np.abs(actual_values - expected_float))))
+        self.observations += 1
+        self.counts["reset"] += decision == 1
+        self.counts["decision_250"] += decision == 250
+        self.counts["ending"] += boundary
+
+    def summarize(self):
+        if self.observations and self.observations != self.expected:
+            raise ValueError("Target frame trace is missing one or more scheduled pre-action samples.")
+        return {
+            "specification": self.specification,
+            "trace_status": "verified" if self.observations else "not_recorded",
+            "verified_observations": self.observations,
+            "scheduled_observations": self.expected,
+            "decision_counts": self.counts,
+            "maximum_rotation_error": self.maximum_error if self.observations else None,
+        }
+
+
+class StateFeedbackTrace(TargetFrameTrace):
+    """Verify policy feedback against the input frame, and against physical costs where recorded."""
+
+    def __init__(self, specification, taper, episodes, targets, weights):
+        super().__init__(specification, episodes, targets)
+        self.taper = taper
+        self.weights = {key: weights[key] for key in ("position_weight", "linear_velocity_weight", "angular_velocity_weight")}
+        if any(not isfinite(weight) or weight <= 0 for weight in self.weights.values()):
+            raise ValueError("Feedback taper audit requires positive finite physical cost weights.")
+        self.previous = None
+        self.verified_dense = 0
+        self.verified_costs = 0
+        self.gain_error = 0.0
+        self.angular_cost_error = 0.0
+        self.position_error = 0.0
+        self.speed_error = 0.0
+
+    @staticmethod
+    def _gain(position, speed):
+        pos_fraction = min(max(float((.03 - position) / .02), 0.), 1.)
+        speed_fraction = min(max(float((.05 - speed) / .03), 0.), 1.)
+        pos_blend = pos_fraction * pos_fraction * (3.0 - 2.0 * pos_fraction)
+        speed_blend = speed_fraction * speed_fraction * (3.0 - 2.0 * speed_fraction)
+        return 1.0 - (1.0 - .65) * (pos_blend * speed_blend)
+
+    @staticmethod
+    def _float32_vector(values, length):
+        return (isinstance(values, list) and len(values) == length
+                and all(type(value) in (float, int) and isfinite(value) and abs(value) <= FLOAT32_MAX
+                        for value in values)
+                and np.asarray(values, dtype=np.float32).tolist() == values)
+
+    def step(self, attempt, row):
+        decision, step = row["decision_step"], row["step"]
+        key = attempt, row["episode_index"]
+        previous = self.previous
+        if decision != 1 and (previous is None or previous[:2] != (key, decision - 1)):
+            raise ValueError(f"Feedback trace missed the prior observation at step {step}.")
+        terminated, truncated = official_ending(self.episodes.get(key), row)
+        sparse = decision in TARGET_FRAME_DECISIONS or terminated or truncated
+        present = set(FEEDBACK_TAPER_FIELDS) & row.keys()
+        if present != (set(FEEDBACK_TAPER_FIELDS) if sparse else set()):
+            raise ValueError(f"Unexpected or incomplete feedback pre-action fields at step {step}.")
+        if sparse:
+            framed, gain = (row[name] for name in FEEDBACK_TAPER_FIELDS)
+            policy = row.get("research_policy_observation")
+            if not self._float32_vector(framed, 19) or not self._float32_vector(policy, 19):
+                raise ValueError(f"Invalid framed or actual policy observation at step {step}.")
+            super().step(attempt, {**row, "research_policy_observation": framed})
+            framed_array = np.asarray(framed, dtype=np.float32)
+            position, speed = np.linalg.norm(framed_array[:3]), np.linalg.norm(framed_array[7:10])
+            expected_gain = self._gain(position, speed)
+            if (type(gain) not in (float, int) or gain != expected_gain
+                    or (decision != 1 and previous[2:] != (framed[10:13], gain, float(position), float(speed)))):
+                raise ValueError(f"Pre-action feedback witnesses disagree with their source at step {step}.")
+            framed_array[10:12] *= gain
+            if framed_array.tolist() != policy:
+                raise ValueError(f"Actual policy observation disagrees with verified frame and taper at step {step}.")
+        else:
+            super().step(attempt, row)
+
+        rates, gain, position, speed = (row.get(name) for name in FEEDBACK_TAPER_DENSE_FIELDS)
+        if (not self._float32_vector(rates, 3) or type(gain) not in (float, int)
+                or not self._float32_vector([position, speed], 2) or position < 0 or speed < 0
+                or gain != self._gain(np.float32(position), np.float32(speed))):
+            raise ValueError(f"Missing or invalid post-step feedback witness at step {step}.")
+        if not terminated:
+            costs = row["costs"]
+            physical_position = sqrt(costs["position"] / self.weights["position_weight"])
+            physical_speed = sqrt(costs["linear_velocity"] / self.weights["linear_velocity_weight"])
+            expected_cost = self.weights["angular_velocity_weight"] * fsum(rate ** 2 for rate in rates)
+            actual_cost = costs["angular_velocity"]
+            # The trace rates and policy norms round to float32. Reward costs come from physical float64 state.
+            if (not isclose(position, physical_position, abs_tol=1e-9, rel_tol=2e-7)
+                    or not isclose(speed, physical_speed, abs_tol=1e-9, rel_tol=2e-7)
+                    or not isclose(actual_cost, expected_cost, abs_tol=1e-14, rel_tol=2e-7)):
+                raise ValueError(f"Post-step feedback witness disagrees with original physical costs at step {step}.")
+            self.position_error = max(self.position_error, abs(position - physical_position))
+            self.speed_error = max(self.speed_error, abs(speed - physical_speed))
+            self.gain_error = max(self.gain_error, abs(gain - self._gain(physical_position, physical_speed)))
+            self.angular_cost_error = max(self.angular_cost_error, abs(actual_cost - expected_cost))
+            self.verified_costs += 1
+        self.verified_dense += 1
+        self.previous = key, decision, rates, gain, position, speed
+        post_step_rates = np.asarray(rates, dtype=np.float32)
+        post_step_rates[:2] *= gain
+        return position, float(np.linalg.norm(post_step_rates))
+
+    def feedback_summary(self):
+        return {"specification": self.taper, "verified_post_step_witnesses": self.verified_dense,
+                "verified_physical_cost_links": self.verified_costs,
+                "ending_steps_without_physical_costs": self.verified_dense - self.verified_costs,
+                "maximum_post_step_gain_reconstruction_error": self.gain_error,
+                "maximum_position_norm_reconstruction_error_m": self.position_error,
+                "maximum_speed_norm_reconstruction_error_m_s": self.speed_error,
+                "maximum_raw_angular_cost_reconstruction_error": self.angular_cost_error}
+
+
+class SplitCreditTrace:
+    """Replay the score history and the causal estimator independently of the learner."""
+
+    def __init__(self, episodes, horizon, hold, rollout, gamma, weights, scoring, *, record_phase_credit=False):
+        self.episodes, self.horizon, self.hold, self.rollout, self.gamma = episodes, horizon, hold, rollout, gamma
+        self.position_weight, self.angular_weight = weights["position_weight"], weights["angular_velocity_weight"]
+        self.early_max, self.hover_max = scoring["early_arrival_max"], scoring["sustained_hover_max"]
+        self.groups = [{} for _ in range(5)]
+        self.fit_count = 0
+        self.current_episode = None
+        self.expected_metrics = {}
+        self.rollout_rows = []
+        self.fit_queue = []
+        self.official_total = 0.0
+        self.phase_credit = {name: [0, 0.] for name in ("early", "middle", "late")} if record_phase_credit else None
+
+    def _history(self, decision, position, angular):
+        phase = (decision // 25,)
+        physical = (*phase, bisect_right((.005, .01, .02), position),
+                    bisect_right((.0005, .001, .003, .01), angular))
+        streak = (*physical, bisect_right((0, 10, 25, 50), self.streak))
+        first = -1 if self.first is None else self.first
+        groups = (), phase, physical, streak, (*streak, bisect_right((-1, 250, 300, 350, 400, 450), first))
+        remaining = self.horizon - decision
+        maximum_tail = self.streak + remaining
+        cap = 0.0
+        if remaining > 0 and maximum_tail >= self.hold:
+            first_possible = decision - self.streak if self.first is None else self.first
+            cap = (self.early_max * ((self.horizon - first_possible) / self.horizon)
+                   + self.hover_max * (maximum_tail / self.horizon))
+        return decision, groups, cap
+
+    def _forecast(self, context):
+        decision, keys, cap = context
+        if not cap:
+            return 0.0
+        payout = 0.0
+        for group, key in zip(self.groups, keys, strict=True):
+            if key in group:
+                count, total = group[key]
+                pseudo_count = 5 if key else 0
+                payout = (total + pseudo_count * payout) / (count + pseudo_count)
+        return self.gamma ** (self.horizon - decision - 1) * min(cap, payout)
+
+    def step(self, attempt, row, feedback_context=None):
+        step, decision = row["step"], row["decision_step"]
+        episode = attempt, row["episode_index"]
+        if attempt != 1:
+            raise ValueError("A split credit study must replay a single frozen training attempt per arm.")
+        if episode != self.current_episode:
+            if decision != 1:
+                raise ValueError(f"Split credit trace missed the first decision of episode {episode}.")
+            self.current_episode = episode
+            self.streak, self.first, self.trajectory = 0, None, []
+        observation = row.get("research_policy_observation")
+        if observation is not None:
+            observation = np.asarray(observation, dtype=np.float32)
+            self.context = self._history(decision - 1, np.linalg.norm(observation[:3]), np.linalg.norm(observation[10:13]))
+        elif decision == 1:
+            raise ValueError(f"Split credit replay needs the initial learner observation at step {step}.")
+        terminated, truncated = official_ending(self.episodes.get(episode), row)
+        done = terminated or truncated
+        components = row["components"]
+        paid = components["early_arrival"] + components["sustained_hover"]
+        if not 0.0 <= paid <= self.early_max + self.hover_max or (paid and not truncated):
+            raise ValueError(f"Invalid official bonus at split credit step {step}.")
+        self.official_total += paid
+        self.trajectory.append(self.context)
+        self.rollout_rows.append((self.context, paid, done))
+        if done:
+            self.fit_queue.append((self.trajectory, paid))
+            self.context = None
+        else:
+            self.streak = self.streak + 1 if row["all_stability_conditions_met"] else 0
+            if self.first is None and self.streak == self.hold:
+                self.first = decision - self.streak
+            if feedback_context is None:
+                costs = row["costs"]
+                feedback_context = (sqrt(costs["position"] / self.position_weight),
+                                    sqrt(costs["angular_velocity"] / self.angular_weight))
+            self.context = self._history(decision, *feedback_context)
+        if step % self.rollout == 0:
+            self._rollout_ending(attempt, step)
+
+    def _rollout_ending(self, attempt, step):
+        if len(self.rollout_rows) != self.rollout:
+            raise ValueError("Split credit trace has an incomplete rollout.")
+        bootstrap = 0.0 if self.context is None else self._forecast(self.context)
+        continuation = bootstrap
+        advantages = []
+        for context, paid, done in reversed(self.rollout_rows):
+            continuation = paid + (0.0 if done else self.gamma * continuation)
+            advantages.append(continuation - self._forecast(context))
+        absolute_advantages = np.abs(np.asarray(advantages[::-1], dtype=np.float32))
+        payouts = np.asarray([paid for _, paid, _ in self.rollout_rows], dtype=np.float32)
+        self.expected_metrics[attempt, step] = (
+            self.fit_count, float(payouts.sum()), float(absolute_advantages.mean()),
+            bootstrap,
+        )
+        if self.phase_credit is not None:
+            decisions = np.fromiter((context[0] + 1 for context, _, _ in self.rollout_rows),
+                                    dtype=np.int32, count=self.rollout)
+            for name, mask in (("early", decisions <= 100), ("middle", (decisions > 100) & (decisions <= 250)),
+                               ("late", decisions > 250)):
+                values = absolute_advantages[mask]
+                phase_credit = self.phase_credit[name]
+                phase_credit[0] += len(values)
+                phase_credit[1] += float(values.sum(dtype=np.float64))
+        for contexts, paid in self.fit_queue:
+            self.fit_count += 1
+            for decision, keys, cap in contexts:
+                if decision % 5 or not cap:
+                    continue
+                for group, key in zip(self.groups, keys, strict=True):
+                    count, total = group.get(key, (0, 0.0))
+                    group[key] = count + 1, total + paid
+        self.rollout_rows.clear()
+        self.fit_queue.clear()
+
+    def snapshot(self):
+        groups = [[[list(key), count, total] for key, (count, total) in sorted(group.items())] for group in self.groups]
+        return {"completed_episodes": self.fit_count, "groups": groups}
+
+    def reconcile(self, updates):
+        errors = {}
+        for index, name in enumerate(SPLIT_CREDIT_METRICS):
+            points = updates[name]
+            keyed = {(point["attempt_id"], point["step"]): point["value"] for point in points}
+            if len(keyed) != len(points) or keyed.keys() != self.expected_metrics.keys():
+                raise ValueError(f"Split credit update metric is missing or duplicated: {name}.")
+            errors[name] = 0.0
+            for key, stored in keyed.items():
+                expected = self.expected_metrics[key][index]
+                if not isfinite(stored) or not isclose(stored, expected, abs_tol=1e-7, rel_tol=1e-7):
+                    raise ValueError(f"Split credit metric {name} at {key} was {stored!r}, independently got {expected!r}.")
+                errors[name] = max(errors[name], abs(stored - expected))
+        if self.rollout_rows or self.fit_queue or self.fit_count != len(self.episodes):
+            raise ValueError("Split credit trace did not account for all completed rollouts and episodes.")
+        summary = {"verified_rollouts": len(self.expected_metrics), "maximum_metric_errors": errors,
+                   "official_payout_total": self.official_total}
+        if self.phase_credit is not None:
+            phase_summary = {}
+            for name, bounds in (("early", [1, 100]), ("middle", [101, 250]), ("late", [251, self.horizon])):
+                count, total = self.phase_credit[name]
+                phase_summary[name] = {"decisions": bounds, "transitions": count,
+                                       "mean_absolute_advantage": total / count if count else None}
+            summary["terminal_advantage_by_decision_phase"] = phase_summary
+        return summary
+
+
+def split_checkpoint_artifacts(run, config, reference, specification, expected_state):
+    model = run / reference / "model.zip"
+    provenance = verify_fork_checkpoint(run, config, Path(reference).name)
+    if provenance["path"] != reference:
+        raise ValueError(f"Unexpected split credit checkpoint path: {reference}.")
+    with ZipFile(model) as archive:
+        torch_names = [name for name in archive.namelist() if name.endswith(".pth")]
+        if sorted(torch_names) != sorted(PPO_PAYLOADS):
+            raise ValueError(f"Split credit changed the PPO weight archive layout: {reference}.")
+        data = json.loads(archive.read("data"))
+        if specification is None:
+            if any(name.startswith("split_credit_") for name in data):
+                raise ValueError(f"Standard PPO checkpoint unexpectedly included split estimator data: {reference}.")
+        elif data.get("split_credit_spec") != specification or data.get("split_credit_state") != expected_state:
+            raise ValueError(f"Split credit checkpoint state differs from the completed history: {reference}.")
+        return {"model_sha256": provenance["model_sha256"],
+                "torch_payload_sha256": {name: sha256(archive.read(name)).hexdigest() for name in PPO_PAYLOADS},
+                "estimator_state": expected_state}
+
+
+def audit_split_no_op(base, run_rows, paired_arm="split_credit_only",
+                      specifications=(None, SPLIT_CREDIT_SPECIFICATION)):
+    before, after = (run_rows[arm] for arm in ("baseline", paired_arm))
+    runs = [base / "experiments" / row["run_id"] for row in (before, after)]
+    configs = [json.loads((run / "configuration.json").read_bytes()) for run in runs]
+    if configs[0] != configs[1]:
+        raise ValueError("The no-bonus arms froze different training configurations.")
+    checkpoint_names = [sorted(path.name for path in (run / "checkpoints").glob("00000001-*") if path.is_dir())
+                        for run in runs]
+    if not checkpoint_names[0] or checkpoint_names[0] != checkpoint_names[1]:
+        raise ValueError("The no-bonus arms published different checkpoint steps.")
+    zero_state = {"completed_episodes": 0, "groups": [[] for _ in range(5)]}
+    payloads = {}
+    for name in checkpoint_names[0]:
+        reference = f"checkpoints/{name}"
+        baseline, treated = (
+            split_checkpoint_artifacts(run, config, reference, spec, None if spec is None else zero_state)
+            for run, config, spec in zip(runs, configs, specifications, strict=True)
+        )
+        if baseline["torch_payload_sha256"] != treated["torch_payload_sha256"]:
+            raise ValueError(f"Split credit changed no-bonus learned weights or optimizer bytes: {reference}.")
+        payloads[name] = baseline["torch_payload_sha256"]
+    trace_names = [[item["name"] for item in run["reward_trace_files"]] for run in (before, after)]
+    if not trace_names[0] or trace_names[0] != trace_names[1]:
+        raise ValueError("The no-bonus arms recorded different reward trace steps.")
+    trace_hashes = {}
+    for name in trace_names[0]:
+        decoded = []
+        for run in runs:
+            with gzip_open(run / "reward-trace" / name, "rb") as trace:
+                decoded.append(sha256(trace.read()).hexdigest())
+        if decoded[0] != decoded[1]:
+            raise ValueError(f"The no-bonus split credit path changed the sampled trace: {name}.")
+        trace_hashes[name] = decoded[0]
+    return {"baseline_run_id": before["run_id"], f"{paired_arm}_run_id": after["run_id"],
+            "matching_checkpoint_torch_payload_sha256": payloads, "matching_decoded_reward_trace_sha256": trace_hashes}
+
+
+def audit_lateral_exposure(run_rows):
+    runs = [run_rows[arm]["research_lateral_impulse_training_audit"] for arm in LATERAL_IMPULSE_ARMS]
+
+    def keyed(rows):
+        return {(row["attempt_id"], row["episode_index"]): row for row in rows}
+
+    schedules = [keyed(run["verified_episode_schedules"]) for run in runs]
+    shared = schedules[0].keys() & schedules[1].keys()
+    if not shared or any(schedules[0][key] != schedules[1][key] for key in shared):
+        raise ValueError("Paired lateral training arms did not share independently verified episode schedules.")
+    events = [keyed(run["applied_events"]) for run in runs]
+    paired_events = events[0].keys() & events[1].keys()
+    if any({k: v for k, v in events[0][key].items() if k != "step"}
+           != {k: v for k, v in events[1][key].items() if k != "step"} for key in paired_events):
+        raise ValueError("The same paired lateral impulse was realized differently in the two arms.")
+    return {
+        "shared_episode_schedules": len(shared), "matched_realized_impulses": len(paired_events),
+        "realized_in_only_one_arm": {name: len(arm.keys() - paired_events)
+                                     for name, arm in zip(LATERAL_IMPULSE_ARMS, events, strict=True)},
+        "unpaired_episode_schedules": {name: len(arm.keys() - shared)
+                                       for name, arm in zip(LATERAL_IMPULSE_ARMS, schedules, strict=True)},
+    }
+
+
+def replay_trace(root, episodes, hold, scheduled=None, shaping=None, impulse=None, frame=None, split=None, *,
+                 check_angular_fields=False, check_impulse_fields=False, check_frame_fields=False):
+    selected_attempts = {attempt for attempt, _ in episodes}
+    sampled_attempts = [attempt for attempt in sorted(selected_attempts)
+                        if (root / "reward-samples" / f"attempt-{attempt:08d}.json").is_file()]
+    if sampled_attempts:
+        raise ValueError(f"Exact reward attribution requires full reward traces. Sampled attempts: {sampled_attempts}.")
+    traces = {key: TraceEpisode(metrics["start_step"], metrics["length"]) for key, metrics in episodes.items()}
+    files = []
+    for path in sorted((root / "reward-trace").glob("*.jsonl.gz")):
+        match = TRACE_NAME.fullmatch(path.name)
+        if match is None:
+            raise ValueError(f"Invalid reward trace file name: {path.name}")
+        attempt, first, last = map(int, match.groups())
+        payload = path.read_bytes()
+        files.append({"name": path.name, "sha256": sha256(payload).hexdigest(), "control_steps": last - first + 1})
+        with gzip_open(BytesIO(payload), "rt", encoding="utf-8") as stream:
+            count = 0
+            for step, line in enumerate(stream, first):
+                count += 1
+                row = json.loads(line)
+                if row["step"] != step:
+                    raise ValueError(f"Reward trace does not match stored steps: {path.name}")
+                if scheduled is not None:
+                    scheduled.step(attempt, row)
+                if shaping is not None:
+                    shaping.step(attempt, row)
+                elif check_angular_fields and any(name in row for name in ANGULAR_SHAPING_FIELDS):
+                    raise ValueError(f"Unshaped research arm has an angular shaping sample at step {step}.")
+                if impulse is not None:
+                    impulse.step(attempt, row)
+                elif check_impulse_fields:
+                    if any(name in row for name in (IMPULSE_FLAG, *IMPULSE_VECTOR_FIELDS)):
+                        raise ValueError(f"Unperturbed research arm has a training impulse sample at step {step}.")
+                    official_ending(episodes.get((attempt, row["episode_index"])), row)
+                feedback_context = None
+                if frame is not None:
+                    feedback_context = frame.step(attempt, row)
+                elif check_frame_fields:
+                    if any(name in row for name in TARGET_FRAME_FIELDS):
+                        raise ValueError(f"The world-frame research arm logged target frame input at step {step}.")
+                    official_ending(episodes.get((attempt, row["episode_index"])), row)
+                if (not isinstance(frame, StateFeedbackTrace)
+                        and any(name in row for name in (*FEEDBACK_TAPER_FIELDS, *FEEDBACK_TAPER_DENSE_FIELDS))):
+                    raise ValueError(f"Research arm unexpectedly logged a state feedback taper at step {step}.")
+                if split is not None:
+                    split.step(attempt, row, feedback_context)
+                if trace := traces.get((attempt, row["episode_index"])):
+                    trace.step(row, hold)
+            if count != last - first + 1:
+                raise ValueError(f"Reward trace size does not match the file name: {path.name}")
+    return traces, files
+
+
+def audited_episode(attempt_id, attempt_start, metrics, trace, task, dt, hold, rollout, decay):
+    first = None if trace.confirmed is None else trace.confirmed - hold
+    success = metrics["completed_horizon"] and trace.tail >= hold
+    paid = trace.scores
+    expected = (0.0, 0.0)
+    if success:
+        scoring = task["scoring"]
+        horizon = task["max_episode_steps"]
+        expected = (scoring["early_arrival_max"] * (horizon - first) / horizon,
+                    scoring["sustained_hover_max"] * trace.tail / horizon)
+    recorded = metrics["early_arrival_bonus"], metrics["sustained_hover_bonus"]
+    comparisons = ((trace.total, metrics["return"]), (trace.tail * dt, metrics["tail_stable_s"]),
+                   *zip(paid, recorded, strict=True), *zip(paid, expected, strict=True))
+    if (trace.decision != trace.length or success != metrics["task_success"]
+            or not all(isclose(a, b, rel_tol=1e-12, abs_tol=1e-12) for a, b in comparisons)):
+        raise ValueError(f"Trace payout or success mismatch for episode {metrics['episode_index']}.")
+    for step, field in ((first, "first_stable_start_s"), (trace.confirmed, "stable_confirmation_s")):
+        recorded_time = metrics[field]
+        matches = recorded_time is None if step is None else recorded_time is not None and isclose(recorded_time, step * dt)
+        if not matches:
+            raise ValueError(f"Trace timing mismatch at {field} for episode {metrics['episode_index']}.")
+
+    finished = trace.start + trace.length
+    actions = (None if first is None else trace.start + first + 1,
+               None if trace.confirmed is None else trace.start + trace.confirmed,
+               finished - trace.tail + 1 if trace.tail else None)
+    timing = {}
+    for name, step in zip(TIMING_FIELDS, actions, strict=True):
+        if step is None:
+            continue
+        delay = finished - step
+        same_rollout = (step - attempt_start - 1) // rollout == (finished - attempt_start - 1) // rollout
+        coefficient = decay**delay if same_rollout else 0.0
+        timing[name] = {"action_step": step, "lag_steps": delay, "same_rollout": same_rollout,
+                        "direct_credit_coefficient": coefficient,
+                        "weighted_early_bonus": coefficient * paid[0], "weighted_hover_bonus": coefficient * paid[1]}
+    return {**{key: metrics[key] for key in (*POSITION_FIELDS, "episode_index", "start_step", "length", "end_reason")},
+            "attempt_id": attempt_id, "end_step": finished, "task_success": success,
+            "early_bonus": paid[0], "hover_bonus": paid[1],
+            "timing": timing}
+
+
+def distribution(values):
+    if not values:
+        return None
+    return {"count": len(values), "mean": fmean(values), "median": median(values),
+            "min": min(values), "max": max(values)}
+
+
+def summarize(episodes):
+    cohorts = {"success": [row for row in episodes if row["task_success"]],
+               "actually_paid": [row for row in episodes if row["early_bonus"] or row["hover_bonus"]]}
+    credit = {}
+    for label, group in cohorts.items():
+        credit[label] = {}
+        for name in TIMING_FIELDS:
+            timing = [row["timing"][name] for row in group]
+            credit[label][name] = {"event_count": len(timing), "same_rollout_count": sum(r["same_rollout"] for r in timing),
+                                   **{key: distribution([r[key] for r in timing]) for key in (
+                                       "lag_steps", "direct_credit_coefficient", "weighted_early_bonus", "weighted_hover_bonus",
+                                   )}}
+    return {"completed_episodes": len(episodes), "successful_episodes": len(cohorts["success"]),
+            "paid_episodes": len(cohorts["actually_paid"]),
+            **{name: {"positive_count": sum(row[name] > 0 for row in episodes),
+                      "scores": distribution([row[name] for row in episodes])} for name in ("early_bonus", "hover_bonus")},
+            "training_episode_metrics": {key: distribution([row[key] for row in episodes]) for key in POSITION_FIELDS},
+            "direct_credit": credit}
+
+
+def analyze_run(db, base, trial, protocol, protocol_hash, source_config, source_checkpoint, seed, arm):
+    run_id = trial["run_id"]
+    root = base / "experiments" / run_id
+    if root.resolve().parent != (base / "experiments").resolve():
+        raise ValueError(f"Run directory is outside the study: {root}")
+    payload = (root / "configuration.json").read_bytes()
+    config = json.loads(payload)
+    provenance = checkpoint(root, config, trial["checkpoint"], trial["config_sha256"], trial["model_sha256"])
+    task = config["goal_task_v2"]
+    schedule = protocol.get("exploration_schedule")
+    shaping_study = "research_angular_shaping" in protocol
+    shaping_specification = protocol.get("research_angular_shaping", {}).get(arm)
+    impulse_study = "research_impulse_training" in protocol
+    impulse_specification = protocol.get("research_impulse_training", {}).get(arm)
+    lateral_study = "research_lateral_impulse_training" in protocol
+    lateral_specification = protocol.get("research_lateral_impulse_training", {}).get(arm)
+    frame_study = "research_target_frame" in protocol
+    frame_specification = protocol.get("research_target_frame", {}).get(arm)
+    taper_specification = protocol.get("research_state_feedback_taper", {}).get(arm)
+    split_study = "research_split_bonus_credit" in protocol
+    split_specification = protocol.get("research_split_bonus_credit", {}).get(arm)
+    expected_hyper = {**source_config["hyperparameters"], **protocol.get("shared_hyperparameter_overrides", {}),
+                      **protocol.get("arm_hyperparameter_overrides", {}).get(arm, {})}
+    if (config["algo"] != "ppo" or config["seed"] != seed or config["env_count"] != 1
+            or config["hyperparameters"] != expected_hyper
+            or task["success"] != protocol["pilot_success"] or task["scoring"] != protocol["scoring_variants"][arm]
+            or (frame_study and (task["max_episode_steps"] != 500 or config["contract"]["observation_dimensions"] != 19))
+            or provenance["step"] != protocol["steps_per_trial"]):
+        raise ValueError(f"Run settings disagree with the paired study: {run_id}")
+    if taper_specification is not None and (
+        config["device"] != "cpu" or config["cpu_threads"] != 1 or config["hyperparameters"]["gamma"] != .99
+        or task["curriculum"]["max_stage"] != "A" or task["yaw_weight"] != source_config["goal_task_v2"]["yaw_weight"]
+        or any(config[key] != source_config[key]
+               for key in ("policy", "net_arch", "vehicle_sha256", "scene_sha256", "resolved_physics"))
+    ):
+        raise ValueError(f"Feedback taper study changed the frozen CPU, policy, physics or base return settings: {run_id}.")
+    origin = db.execute("SELECT source_run_id, payload, ready FROM forks WHERE run_id=?", (run_id,)).fetchone()
+    source_name = Path(protocol["source"]).name
+    expected_origin = {"source_run_id": source_name, "source_step": source_checkpoint["step"],
+                       "source_checkpoint_id": Path(source_checkpoint["path"]).name, "weight_initialization": "weights",
+                       "source_configuration_sha256": source_checkpoint["configuration_sha256"],
+                       "source_model_sha256": source_checkpoint["model_sha256"]}
+    if origin is None or origin[0] != source_name or (schedule is None and not origin[2]):
+        raise ValueError(f"Run lacks a recorded ready fork from the study source: {run_id}")
+    origin_payload = json.loads(origin[1])
+    if any(origin_payload.get(key) != value for key, value in expected_origin.items()):
+        raise ValueError(f"Training fork provenance does not match the study source: {run_id}")
+    if schedule is not None:
+        expected_origin.update(research_schedule=schedule, protocol_sha256=protocol_hash, ready=True)
+        if shaping_specification is not None:
+            expected_origin["research_angular_shaping"] = shaping_specification
+        if impulse_specification is not None:
+            expected_origin["research_impulse_training"] = impulse_specification
+        if lateral_specification is not None:
+            expected_origin["research_lateral_impulse_training"] = lateral_specification
+        if frame_specification is not None:
+            expected_origin["research_target_frame"] = frame_specification
+        if taper_specification is not None:
+            expected_origin["research_state_feedback_taper"] = taper_specification
+        if split_specification is not None:
+            expected_origin["research_split_bonus_credit"] = split_specification
+        baseline = verify_fork_checkpoint(root, config, "00000001-000000000000")
+        manifests = [(root / checkpoint / "manifest.json").read_bytes()
+                     for checkpoint in (baseline["path"], provenance["path"])]
+        other_lineage = [json.loads(manifest)["fork"] for manifest in manifests]
+        if (baseline["step"] != 0 or any(origin_payload.get(key) != value for key, value in expected_origin.items())
+                or any(key in origin_payload and key not in expected_origin for key in (
+                    "research_angular_shaping", "research_impulse_training", "research_lateral_impulse_training",
+                    "research_target_frame", "research_split_bonus_credit", "research_state_feedback_taper",
+                ))
+                or origin_payload != json.loads((root / "fork.json").read_bytes())
+                or any(lineage != origin_payload for lineage in other_lineage)):
+            raise ValueError(f"Scheduled fork lineage or frozen protocol hash does not match: {run_id}.")
+    row = db.execute("SELECT status, step, config FROM runs WHERE id=?", (run_id,)).fetchone()
+    if row is None or row[:2] != ("completed", provenance["step"]) or json.loads(row[2]) != config:
+        raise ValueError(f"Run registry does not match the completed checkpoint: {run_id}")
+
+    attempts = dict(db.execute("SELECT attempt_id, start_step FROM attempts WHERE run_id=?", (run_id,)))
+    episodes = {(attempt, index): json.loads(metrics) for attempt, index, metrics in db.execute(
+        "SELECT attempt_id, episode_index, metrics FROM episodes WHERE run_id=? AND metrics IS NOT NULL ORDER BY id", (run_id,),
+    )}
+    if ((impulse_study or lateral_study) and impulse_specification is None and lateral_specification is None
+            and any(IMPULSE_FLAG in episode for episode in episodes.values())):
+        raise ValueError(f"Unperturbed research arm recorded completed episode impulse exposure: {run_id}.")
+    hyper = config["hyperparameters"]
+    rollout, gamma, lam = hyper["n_steps"], hyper["gamma"], hyper["gae_lambda"]
+    bonus_gamma = gamma if split_specification is None else split_specification.get("bonus_gamma", gamma)
+    dt = config["reward_scoring"]["control_dt_s"]
+    hold = max(1, ceil(task["success"]["hold_s"] / dt - 1e-12))
+    scheduled = None if schedule is None else ScheduleTrace(schedule, task["max_episode_steps"], rollout, attempts)
+    weights = config["reward_scoring"]["weights"]
+    has_bonus = bool(task["scoring"]["early_arrival_max"] or task["scoring"]["sustained_hover_max"])
+    split = None
+    if split_specification is not None and has_bonus:
+        if attempts != {1: 0} or lam != 1.0:
+            raise ValueError(f"Split credit run lacks one frozen lambda-one training attempt: {run_id}.")
+        split = SplitCreditTrace(episodes, task["max_episode_steps"], hold, rollout, bonus_gamma, weights, task["scoring"],
+                                 record_phase_credit=taper_specification is not None)
+    shaping = None if shaping_specification is None else AngularShapingTrace(
+        shaping_specification, episodes, weights["position_weight"], weights["angular_velocity_weight"],
+        task["max_episode_steps"],
+    )
+    impulse = None if impulse_specification is None else ImpulseTrainingTrace(
+        impulse_specification, seed, episodes, weights["linear_velocity_weight"], task["max_episode_steps"],
+    )
+    frame = None
+    if frame_specification is not None:
+        targets = {(attempt, index): json.loads(sample)["target_yaw_rad"] for attempt, index, sample in db.execute(
+            "SELECT attempt_id, episode_index, sample FROM episodes WHERE run_id=? ORDER BY id", (run_id,),
+        )}
+        if taper_specification is None:
+            frame = TargetFrameTrace(frame_specification, episodes, targets)
+        else:
+            frame = StateFeedbackTrace(frame_specification, taper_specification, episodes, targets, weights)
+        if lateral_specification is not None:
+            impulse = LateralImpulseTrainingTrace(lateral_specification, seed, episodes,
+                                                   weights["linear_velocity_weight"], task["max_episode_steps"], targets)
+    traces, files = replay_trace(
+        root, episodes, hold, scheduled, shaping, impulse, frame, split,
+        check_angular_fields=shaping_study or impulse_study or frame_study,
+        check_impulse_fields=impulse_study or frame_study, check_frame_fields=frame_study,
+    )
+    observed = [audited_episode(attempt, attempts[attempt], metrics, traces[(attempt, index)],
+                                task, dt, hold, rollout, bonus_gamma * lam)
+                for (attempt, index), metrics in episodes.items()]
+    updates = defaultdict(list)
+    fields = METRIC_FIELDS if scheduled is None else (*METRIC_FIELDS, *LIKELIHOOD_FIELDS, *SCALE_FIELDS)
+    if split is not None:
+        fields = (*fields, *SPLIT_CREDIT_METRICS)
+    for step, attempt_id, data in db.execute("SELECT step, attempt_id, payload FROM metrics WHERE run_id=? ORDER BY id", (run_id,)):
+        stored = json.loads(data).get("metrics", {})
+        if split_study and split is None and any(metric.startswith("train/split_bonus_") for metric in stored):
+            raise ValueError(f"Inactive split credit path logged an estimator update: {run_id}, {step}.")
+        for metric in fields:
+            if (name := f"train/{metric}") in stored:
+                updates[metric].append({"step": step, "attempt_id": attempt_id, "value": stored[name]})
+    schedule_audit = {} if scheduled is None else {"scheduled_exploration_audit": scheduled.reconcile(updates)}
+    shaping_audit = {} if shaping is None else {"research_angular_shaping_audit": shaping.summarize()}
+    impulse_audit = {}
+    if impulse is not None:
+        audit_key = "research_impulse_training_audit" if lateral_specification is None else "research_lateral_impulse_training_audit"
+        impulse_audit[audit_key] = impulse.summarize()
+    frame_audit = {}
+    if frame_study:
+        frame_audit["research_target_frame_audit"] = {
+            "lineage_sha256": {
+                "fork.json": sha256((root / "fork.json").read_bytes()).hexdigest(),
+                f"{baseline['path']}/manifest.json": sha256(manifests[0]).hexdigest(),
+                f"{provenance['path']}/manifest.json": sha256(manifests[1]).hexdigest(),
+            },
+            **({"specification": None, "trace_status": "world_frame", "verified_observations": 0}
+               if frame is None else frame.summarize()),
+        }
+    if taper_specification is not None:
+        if frame.verified_dense != provenance["step"]:
+            raise ValueError(f"Feedback witness count disagrees with frozen control steps: {run_id}.")
+        frame_audit["research_state_feedback_taper_audit"] = frame.feedback_summary()
+    split_audit = {}
+    if split_study:
+        if frame is None or frame.observations != frame.expected or not frame.observations:
+            raise ValueError(f"Split credit requires verified target frame samples in every arm: {run_id}.")
+        empty_state = {"completed_episodes": 0, "groups": [[] for _ in range(5)]}
+        initial_state = None if split_specification is None else empty_state
+        final_state = split.snapshot() if split is not None else initial_state
+        if not has_bonus and any(item["early_bonus"] or item["hover_bonus"] for item in observed):
+            raise ValueError(f"Zero-bonus path has a nonzero payout: {run_id}.")
+        split_audit["research_split_bonus_credit_audit"] = {
+            "specification": split_specification,
+            "initial": split_checkpoint_artifacts(root, config, baseline["path"], split_specification, initial_state),
+            "final": split_checkpoint_artifacts(root, config, provenance["path"], split_specification, final_state),
+            "active_credit": split is not None,
+            **(split.reconcile(updates) if split is not None else {"verified_rollouts": 0}),
+        }
+        if taper_specification is not None:
+            split_audit["research_split_bonus_credit_audit"]["bonus_gamma"] = bonus_gamma
+    if impulse is not None:
+        for episode in observed:
+            key = episode["attempt_id"], episode["episode_index"]
+            episode[IMPULSE_FLAG] = key in impulse.applied
+    return {"run_id": run_id, "checkpoint": provenance, "frozen_config_file_sha256": sha256(payload).hexdigest(),
+            "recorded_fork": expected_origin, "n_steps": rollout, "gamma": gamma, "gae_lambda": lam,
+            "control_dt_s": dt, "hold_steps": hold, "reward_trace_files": files,
+            "summary": summarize(observed), "completed_episodes": observed, "training_updates": updates,
+            **schedule_audit, **shaping_audit, **impulse_audit, **frame_audit, **split_audit}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--study-dir", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True, help="new JSON output under /mnt/neuroflight-data")
+    args = parser.parse_args()
+    base = args.study_dir.resolve(strict=True)
+    data_root = Path("/mnt/neuroflight-data")
+    if data_root not in args.output.resolve().parents or args.output.exists():
+        parser.error("the output must be a new file under /mnt/neuroflight-data")
+    files = {name: (base / name).read_bytes() for name in ("protocol.json", "trials.json")}
+    protocol, trials = (json.loads(files[name]) for name in ("protocol.json", "trials.json"))
+    split_study = "research_split_bonus_credit" in protocol
+    lateral_study = "research_lateral_impulse_training" in protocol
+    taper_study = "research_state_feedback_taper" in protocol
+    if taper_study and (
+        not split_study or "research_target_frame" not in protocol or lateral_study
+        or any(key in protocol for key in ("research_angular_shaping", "research_impulse_training"))
+        or protocol.get("shared_hyperparameter_overrides") != FEEDBACK_TAPER_HYPERPARAMETERS
+    ):
+        raise ValueError("State feedback taper requires its frozen target-frame and split-credit factorial protocol.")
+    if lateral_study and (not split_study or "research_target_frame" not in protocol
+                          or any(key in protocol for key in ("research_angular_shaping", "research_impulse_training"))
+                          or protocol["research_lateral_impulse_training"] != dict.fromkeys(
+                              LATERAL_IMPULSE_ARMS, LATERAL_IMPULSE_SPECIFICATION)):
+        raise ValueError("Lateral training requires its frozen target-frame and split-credit factorial protocol.")
+    if split_study and "research_target_frame" not in protocol:
+        raise ValueError("Split credit requires the same frozen target frame in all four arms.")
+    if "research_angular_shaping" in protocol:
+        shaping = protocol["research_angular_shaping"]
+        if ("exploration_schedule" not in protocol or not isinstance(shaping, dict) or not shaping
+                or shaping.keys() - protocol["scoring_variants"].keys() or any(value is None for value in shaping.values())):
+            raise ValueError("Research angular shaping needs defined arms and a frozen exploration schedule.")
+    if "research_impulse_training" in protocol:
+        scores = protocol["scoring_variants"]
+        serialized_specifications = json.dumps(protocol["research_impulse_training"], sort_keys=True)
+        expected_specifications = json.dumps(dict.fromkeys(IMPULSE_ARMS, IMPULSE_SPECIFICATION), sort_keys=True)
+        if ("exploration_schedule" not in protocol or "research_angular_shaping" in protocol
+                or serialized_specifications != expected_specifications
+                or scores.keys() != {"baseline", "default_bonuses", *IMPULSE_ARMS}
+                or scores["impulse_only"] != scores["baseline"] or scores["impulse_and_bonuses"] != scores["default_bonuses"]
+                or protocol["pilot_success"] != protocol["strict_success"]):
+            raise ValueError("Training impulse audit requires the frozen four-arm protocol with identical strict gates.")
+    if "research_target_frame" in protocol:
+        scores = protocol["scoring_variants"]
+        expected_scores = {
+            "baseline": {"position_weight": 1.0, "early_arrival_max": 0.0, "sustained_hover_max": 0.0},
+            "default_bonuses": {"position_weight": 1.0, "early_arrival_max": 5.0, "sustained_hover_max": 10.0},
+        }
+        if taper_study:
+            arm_names = FEEDBACK_TAPER_ARMS
+        elif lateral_study:
+            arm_names = LATERAL_IMPULSE_ARMS
+        else:
+            arm_names = SPLIT_CREDIT_ARMS if split_study else TARGET_FRAME_ARMS
+        expected_scores[arm_names[0]] = expected_scores["baseline"]
+        expected_scores[arm_names[1]] = expected_scores["default_bonuses"]
+        frame_arms = expected_scores if split_study else TARGET_FRAME_ARMS
+        expected_frame = dict.fromkeys(frame_arms, TARGET_FRAME_SPECIFICATION)
+        split_arms = expected_scores if lateral_study or taper_study else arm_names
+        expected_split = dict.fromkeys(split_arms, SPLIT_CREDIT_SPECIFICATION)
+        if taper_study:
+            expected_split.update(dict.fromkeys(FEEDBACK_TAPER_ARMS, UNDISCOUNTED_CREDIT_SPECIFICATION))
+            if protocol["research_state_feedback_taper"] != dict.fromkeys(expected_scores, FEEDBACK_TAPER_SPECIFICATION):
+                raise ValueError("State feedback taper must be identical across all four arms.")
+        if split_study and (protocol["research_split_bonus_credit"] != expected_split
+                            or protocol["shared_hyperparameter_overrides"].get("gae_lambda") != 1.0):
+            raise ValueError("Split credit requires the frozen paired treatment and lambda-one protocol.")
+        if ("exploration_schedule" not in protocol or protocol.get("arm_hyperparameter_overrides")
+                or any(key in protocol for key in ("research_angular_shaping", "research_impulse_training"))
+                or protocol["research_target_frame"] != expected_frame or scores != expected_scores
+                or protocol["pilot_success"] != protocol["strict_success"]):
+            raise ValueError("Target frame audit requires the frozen four-arm protocol with identical strict gates.")
+    protocol_hash = sha256(files["protocol.json"]).hexdigest()
+    source = Path(protocol["source"])
+    source_copy = base / "experiments" / source.name
+    source_config = json.loads((source_copy / "configuration.json").read_bytes())
+    if "research_target_frame" in protocol and protocol["strict_success"] != source_config["goal_task_v2"]["success"]:
+        raise ValueError("Target frame study changed the source success thresholds.")
+    origin = checkpoint(source_copy, source_config, protocol["source_checkpoint"],
+                        protocol["source_config_sha256"], protocol["source_model_sha256"])
+    if split_study:
+        if checkpoint(source, source_config, protocol["source_checkpoint"], protocol["source_config_sha256"],
+                      protocol["source_model_sha256"]) != origin:
+            raise ValueError("The original source checkpoint differs from the frozen source copy.")
+        with ZipFile(source_copy / origin["path"] / "model.zip") as archive:
+            source_policy_sha256 = sha256(archive.read("policy.pth")).hexdigest()
+    runs = {}
+    split_no_op = {}
+    lateral_exposure = {}
+    with closing(sqlite3.connect((base / "experiments.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        for seed in protocol["train_seeds"]:
+            arms = trials[str(seed)]
+            if arms.keys() != protocol["scoring_variants"].keys():
+                raise ValueError(f"Incomplete trials for training seed {seed}.")
+            runs[seed] = {}
+            for arm, trial in arms.items():
+                print(f"Auditing training seed {seed}, {arm}", flush=True)
+                runs[seed][arm] = analyze_run(db, base, trial, protocol, protocol_hash, source_config, origin, seed, arm)
+            if split_study:
+                for arm, run in runs[seed].items():
+                    policy = run["research_split_bonus_credit_audit"]["initial"]["torch_payload_sha256"]["policy.pth"]
+                    if policy != source_policy_sha256:
+                        raise ValueError(f"Split credit study changed initial source policy bytes: {seed}, {arm}.")
+                if lateral_study:
+                    lateral_exposure[seed] = audit_lateral_exposure(runs[seed])
+                elif taper_study:
+                    split_no_op[seed] = audit_split_no_op(
+                        base, runs[seed], paired_arm=FEEDBACK_TAPER_ARMS[0],
+                        specifications=(SPLIT_CREDIT_SPECIFICATION, UNDISCOUNTED_CREDIT_SPECIFICATION),
+                    )
+                else:
+                    split_no_op[seed] = audit_split_no_op(base, runs[seed])
+    result = {
+        "study_dir": str(base), "source_dir": str(source), "verified_source_copy": origin,
+        "study_file_sha256": {name: sha256(payload).hexdigest() for name, payload in files.items()},
+        "method": "At fixed critic predictions, direct GAE contribution from a reward is (gamma * lambda)^lag "
+                  "within one sampled rollout and zero across rollout boundaries. Value estimates can carry "
+                  "information across boundaries. This is not the normalized advantage or measured gradient.",
+        "timing": "The stable interval start uses the action for its first passing control interval. "
+                  "Confirmation uses the action that finishes the required hold. Rollout origin resets at resumed attempts.",
+        "runs": runs,
+    }
+    if "exploration_schedule" in protocol:
+        result["exploration_schedule"] = protocol["exploration_schedule"]
+    if "research_angular_shaping" in protocol:
+        result["research_angular_shaping"] = protocol["research_angular_shaping"]
+    if "research_impulse_training" in protocol:
+        result["research_impulse_training"] = protocol["research_impulse_training"]
+    if "research_target_frame" in protocol:
+        result["research_target_frame"] = protocol["research_target_frame"]
+    if taper_study:
+        result["research_state_feedback_taper"] = protocol["research_state_feedback_taper"]
+        result["taper_credit_method"] = (
+            "The timestep weights for the isolated terminal bonuses use the arm's audited bonus_gamma, while the "
+            "base return keeps gamma 0.99 in every arm. At a rollout boundary, a causal prior-episode estimate "
+            "provides the terminal bonus bootstrap only for a continuing episode."
+        )
+    if split_study:
+        result["research_split_bonus_credit"] = protocol["research_split_bonus_credit"]
+        result["source_policy_pth_sha256"] = source_policy_sha256
+        if lateral_study:
+            result["research_lateral_impulse_training"] = protocol["research_lateral_impulse_training"]
+            result["matched_lateral_training_exposure"] = lateral_exposure
+        else:
+            result["split_credit_no_bonus_equivalence"] = split_no_op
+    with args.output.open("x", encoding="utf-8") as output:
+        json.dump(result, output, ensure_ascii=False, indent=2, allow_nan=False)
+        output.write("\n")
+
+
+if __name__ == "__main__":
+    main()

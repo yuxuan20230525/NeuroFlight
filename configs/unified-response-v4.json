@@ -1,0 +1,44 @@
+{
+  "version": "response-v4",
+  "initialization": {
+    "position": 4.5,
+    "velocity": 1.4,
+    "rate": 0.235,
+    "tilt": 2.6,
+    "horizontal_scale": 0.6,
+    "height": 8.0,
+    "climb": 2.1,
+    "vertical_scale": 2.0,
+    "yaw": 2.55,
+    "turn": 2.2,
+    "turn_scale": 6.0,
+    "wide_fraction": 0.83,
+    "narrow": 9.0,
+    "wide": 1.4,
+    "widths": [
+      0.8,
+      0.64,
+      0.64,
+      0.8
+    ],
+    "jitter": 0.001
+  },
+  "epochs": 8,
+  "delta_penalty": 0.02,
+  "development_actor": "46faa8187a44aee38d595a777e78dbd7fadd10837c03e85db86b092b323d9dc7",
+  "evidence": {
+    "protocol.json": "df36ed1c894612281cbb87839dc71720f17b97d13d2329fd43fe559eb6bfb3ea",
+    "lineage.json": "d428de56ebf3198473399a3394b33b278c8b8e7ab594d81b2f86d3d4ad3413a0",
+    "status.json": "72d52ba9c12d657c4c5042f7fe2bac9a251472ae5abf673140e9567c2f604b05",
+    "comparison.json": "985607d762c6d0597b6535aed5b5452fd4ec0279bd3bb1a32720f753a03c2c95",
+    "startup-regression.json": "a60e229b2f81360c610dce16fba13f9d79098c6e29f2bf3072b92d4578fdbac7",
+    "protection.json": "c8d7be1b342a13f3ec6b60b2ae8586011de2ceadd6d0dabaf85ed5dc2c276785",
+    "pilot-A.json": "dabff509981080adea1fbb1038a795f784bf11f6c4dcbe26f53d0b5820411d56",
+    "pilot-B.json": "6b1eca471a53dd44bba53ac5af9ddf67897ef0da2fc2c269ca96a8d914020486",
+    "pilot-C.json": "538bf36d8de1b8624b63240e9be72b981fa4c215cfd59484f99a7c69d221a7a4"
+  },
+  "development": {
+    "starts-balanced.json": "34b2b896f46bc674eecf2187c4e266282a3e2aadee8d58d6550cc7783ff9456e",
+    "panel-balanced.json": "21089df54ccba3d2295143c47d622c76821c6a4a8ceb24ed617a2d6cdca0c3de"
+  }
+}

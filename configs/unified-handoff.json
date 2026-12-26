@@ -1,0 +1,24 @@
+{
+  "version": "unified-handoff-v1",
+  "source_run": "20261216T140347Z-ppo-6e758a28ba",
+  "stop_checkpoint": "00000006-000249417472",
+  "seed": 42,
+  "pilot_steps": 32768,
+  "formal_steps": 256000000,
+  "cpu_threads": 2,
+  "checkpoint_interval": 4096,
+  "minimum_free_gib": 36,
+  "distill_epochs": 50,
+  "distill_lr": 0.0001,
+  "trial_seeds": [8300001, 20],
+  "mixed_seeds": [8400001, 100],
+  "protection": {
+    "max_joint_drop": 0.05,
+    "max_hover_drop": 0.02,
+    "max_mode_drop": 0.10,
+    "max_tracking_rmse_increase_m": 0.01,
+    "max_yaw_rmse_increase_deg": 0.5,
+    "mixed_hover_floor": 0.90,
+    "max_pilot_gap": 0.05
+  }
+}

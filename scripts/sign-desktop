@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+version=$(.venv/bin/python -B -c 'from neuroflight.desktop import VERSION; print(VERSION)')
+key=${NEUROFLIGHT_SIGNING_KEY:-"$HOME/.local/share/neuroflight-signing/neuroflight-v1.key"}
+file="neuroflight_${version}_amd64.deb"
+test "$(dpkg-deb -f "release/$file" Version)" = "$version"
+hash=$(sha256sum "release/$file" |cut -d' ' -f1)
+printf '{"file":"%s","sha256":"%s","version":"%s"}\n' "$file" "$hash" "$version" >release/update.json
+openssl pkeyutl -sign -inkey "$key" -rawin -in release/update.json -out release/update.sig
+openssl pkeyutl -verify -pubin -inkey src/neuroflight/desktop/release.pub -rawin -in release/update.json -sigfile release/update.sig

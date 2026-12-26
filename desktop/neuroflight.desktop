@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=NeuroFlight
+GenericName=Quadrotor simulation and PPO research
+GenericName[zh_CN]=四旋翼仿真与强化学习工作站
+Comment[zh_CN]=本地三维仿真、训练、实验管理和模型评估
+Exec=neuroflight-desktop
+Icon=neuroflight
+Terminal=false
+Categories=Science;Education;
+StartupNotify=true
+StartupWMClass=neuroflight-desktop

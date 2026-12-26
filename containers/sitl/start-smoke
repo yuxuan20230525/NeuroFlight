@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -eo pipefail
+
+source /opt/ros/jazzy/setup.bash
+source /opt/neuroflight/ros_ws/install/local_setup.bash
+
+MicroXRCEAgent udp4 -p 8888 &
+agent_pid=$!
+trap 'kill "$agent_pid" 2>/dev/null || true; wait "$agent_pid" 2>/dev/null || true' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+python3 -u /opt/neuroflight/read_telemetry.py "$agent_pid"

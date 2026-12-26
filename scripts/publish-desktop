@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# For maintainers with a GitHub SSH login but no stored API credentials.
+# The temporary distribution ref is NOT merged into the source branch.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+./scripts/sign-desktop
+version=$(.venv/bin/python -B -c 'from neuroflight.desktop import VERSION; print(VERSION)')
+file="neuroflight_${version}_amd64.deb"
+if command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
+  exec gh release create "v$version" "release/$file" release/update.json release/update.sig \
+     --target "$(git rev-parse HEAD)" --title "NeuroFlight v$version" --notes "Ubuntu 24.04 x86_64 · 三维仿真、PPO 训练与 Python SDK"
+fi
+source=$(git rev-parse HEAD)
+test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$source"
+ref="refs/heads/distribute/v$version"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+split -b 40M -d "release/$file" "$tmp/part-"
+export GIT_INDEX_FILE="$tmp/index"
+git read-tree "$source"
+for asset in "$tmp"/part-* release/update.json release/update.sig; do
+  git update-index --add --cacheinfo "100644,$(git hash-object -w "$asset"),payload/$(basename "$asset")"
+done
+revision=$(git commit-tree "$(git write-tree)" -p "$source" -m "Deliver signed v$version artifacts to GitHub Releases")
+git -c pack.compression=0 push origin "$revision:$ref"
+echo "核实 GitHub Release 的下载与签名后，清理本次临时发布分支：git push origin --delete distribute/v$version"

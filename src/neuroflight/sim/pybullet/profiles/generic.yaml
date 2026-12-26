@@ -1,0 +1,60 @@
+name: generic
+units: SI
+body_frame: FLU
+world_frame: Z-up
+
+source:
+  description: Synthetic quadrotor profile for verifying that the environment accepts different airframes by configuration.
+
+physics:
+  gravity: 9.8
+  physics_dt: 0.004
+  control_substeps: 5
+
+mass_elements:
+  - name: body
+    mass: 1.0
+    position: [0.0, 0.0, 0.0]
+    inertia:
+      - [0.004, 0.0, 0.0]
+      - [0.0, 0.005, 0.0]
+      - [0.0, 0.0, 0.006]
+
+rotors:
+  - name: front_left
+    position: [0.14, 0.14, 0.0]
+    spin: cw
+    thrust_coefficient: &thrust_coefficient 7.0e-06
+    max_speed: &max_speed 850.0
+    yaw_moment_per_thrust: &moment 0.01
+    time_constant_up: &time_up 0.01
+    time_constant_down: &time_down 0.02
+  - name: front_right
+    position: [0.14, -0.14, 0.0]
+    spin: ccw
+    thrust_coefficient: *thrust_coefficient
+    max_speed: *max_speed
+    yaw_moment_per_thrust: *moment
+    time_constant_up: *time_up
+    time_constant_down: *time_down
+  - name: rear_right
+    position: [-0.14, -0.14, 0.0]
+    spin: cw
+    thrust_coefficient: *thrust_coefficient
+    max_speed: *max_speed
+    yaw_moment_per_thrust: *moment
+    time_constant_up: *time_up
+    time_constant_down: *time_down
+  - name: rear_left
+    position: [-0.14, 0.14, 0.0]
+    spin: ccw
+    thrust_coefficient: *thrust_coefficient
+    max_speed: *max_speed
+    yaw_moment_per_thrust: *moment
+    time_constant_up: *time_up
+    time_constant_down: *time_down
+
+collisions:
+  - size: [0.2, 0.2, 0.08]
+    position: [0.0, 0.0, 0.0]
+    rpy: [0.0, 0.0, 0.0]

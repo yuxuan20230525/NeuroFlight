@@ -1,0 +1,9 @@
+{
+  "precision": true,
+  "max_episode_steps": 500,
+  "yaw_weight": 0.2,
+  "scoring": {"position_weight": 1.0, "early_arrival_max": 5.0, "sustained_hover_max": 10.0},
+  "curriculum": {"initial_stage": "A", "max_stage": "C", "window_episodes": 100, "success_threshold": 0.9},
+  "success": {"position_m": 0.01, "linear_speed_m_s": 0.01, "tilt_deg": 0.5,
+              "yaw_error_deg": 0.5, "angular_speed_rad_s": 0.001, "hold_s": 1.0}
+}

@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""Compare terminal rewards with a shared episode-dependent PPO exploration schedule."""
+
+import argparse
+from contextlib import closing
+from datetime import datetime, timezone
+from functools import partial
+from hashlib import sha256
+import json
+from math import isfinite
+import os
+from pathlib import Path
+from runpy import run_path
+from uuid import uuid4
+
+from stable_baselines3.common.vec_env import DummyVecEnv
+
+from neuroflight.envs.goal_v2 import PositionYawEnv
+from neuroflight.training.checkpoints import publish_checkpoint, restore_fork_weights, verify_fork_checkpoint
+from neuroflight.training.managed import _EpisodeMonitor, _flush_rewards, _metrics, _training_threads
+from neuroflight.training.managed_config import freeze_fork_config, resolve_frozen_configuration, training_seeds
+from neuroflight.training.manager import experiment_registry
+from neuroflight.training.slots import training_slot
+
+from stable_reward_angular_monitor import ANGULAR_SHAPING, LATE_ANGULAR_SHAPING, AngularSignalMonitor
+from stable_reward_scheduled_ppo import EXPLORATION_SCHEDULE as SCHEDULE, ScheduledPPO
+
+
+COMMON = run_path(str(Path(__file__).with_name("ablate-stable-rewards")))
+STRICT = {"position_m": .01, "linear_speed_m_s": .01, "tilt_deg": .5, "yaw_error_deg": .5,
+          "angular_speed_rad_s": .001, "hold_s": 1.}
+SHARED = {"learning_rate": 3e-6, "n_steps": 1024, "gae_lambda": 1.}
+ARMS = {arm: dict(zip(COMMON["SCORE_KEYS"], COMMON["TERMINAL_ARMS"][arm], strict=True))
+        for arm in ("baseline", "early_and_hover")}
+DEFAULT_BONUSES = {"position_weight": 1., "early_arrival_max": 5., "sustained_hover_max": 10.}
+ANGULAR_ARMS = {"baseline": ARMS["baseline"], "default_bonuses": DEFAULT_BONUSES,
+                "angular_only": ARMS["baseline"], "angular_and_bonuses": DEFAULT_BONUSES}
+IMPULSE_ARMS = {"baseline": ARMS["baseline"], "default_bonuses": DEFAULT_BONUSES,
+                "impulse_only": ARMS["baseline"], "impulse_and_bonuses": DEFAULT_BONUSES}
+TARGET_FRAME_ARMS = {"baseline": ARMS["baseline"], "default_bonuses": DEFAULT_BONUSES,
+                     "target_frame_only": ARMS["baseline"], "target_frame_and_bonuses": DEFAULT_BONUSES}
+SPLIT_CREDIT_ARMS = {"baseline": ARMS["baseline"], "default_bonuses": DEFAULT_BONUSES,
+                     "split_credit_only": ARMS["baseline"], "split_credit_and_bonuses": DEFAULT_BONUSES}
+LATERAL_IMPULSE_ARMS = {"baseline": ARMS["baseline"], "default_bonuses": DEFAULT_BONUSES,
+                        "lateral_only": ARMS["baseline"], "lateral_and_bonuses": DEFAULT_BONUSES}
+TAPER_CREDIT_ARMS = {"baseline": ARMS["baseline"], "default_bonuses": DEFAULT_BONUSES,
+                    "undiscounted_only": ARMS["baseline"], "undiscounted_and_bonuses": DEFAULT_BONUSES}
+RESEARCH_FIELDS = ("research_angular_shaping", "research_impulse_training", "research_target_frame",
+                   "research_split_bonus_credit", "research_lateral_impulse_training", "research_state_feedback_taper")
+record = COMMON["record"]
+
+
+def plan(source, config, reference, args):
+    task = config["goal_task_v2"]
+    if config["hyperparameters"]["gamma"] != .99 or task["success"] != STRICT:
+        raise ValueError("The original PPO source must use gamma 0.99 and the frozen strict gates.")
+    manifest = json.loads((source / reference["path"] / "manifest.json").read_text())
+    if "research_source" in manifest:
+        raise ValueError("Use the original checkpoint rather than an already scaled exploration artifact.")
+    protocol = {
+        "source": str(source), "source_config_sha256": reference["configuration_sha256"],
+        "source_checkpoint": reference["path"], "source_model_sha256": reference["model_sha256"],
+        "scoring_variants": {**ARMS, "default_bonuses": DEFAULT_BONUSES} if args.dose_followup else ARMS,
+        "train_seeds": args.train_seeds, "eval_seeds": args.eval_seeds, "steps_per_trial": args.steps,
+        "initial_distances_m": COMMON["DISTANCES"], "pilot_success": STRICT, "strict_success": STRICT,
+        "exploration_schedule": SCHEDULE, "shared_hyperparameter_overrides": SHARED,
+        "suite": "paired scheduled-noise PPO / PyBullet DIRECT, deterministic offline evaluation",
+    }
+    if args.angular_signal_followup or args.late_angular_signal_followup:
+        shaping = LATE_ANGULAR_SHAPING if args.late_angular_signal_followup else ANGULAR_SHAPING
+        protocol["scoring_variants"] = ANGULAR_ARMS
+        protocol["research_angular_shaping"] = dict.fromkeys(("angular_only", "angular_and_bonuses"), shaping)
+    if args.impulse_training_followup:
+        from stable_reward_impulse_monitor import IMPULSE_TRAINING
+
+        protocol["scoring_variants"] = IMPULSE_ARMS
+        protocol["research_impulse_training"] = dict.fromkeys(("impulse_only", "impulse_and_bonuses"), IMPULSE_TRAINING)
+    if args.target_frame_followup:
+        from stable_reward_target_frame import TARGET_FRAME
+
+        protocol["scoring_variants"] = TARGET_FRAME_ARMS
+        protocol["research_target_frame"] = dict.fromkeys(("target_frame_only", "target_frame_and_bonuses"), TARGET_FRAME)
+    if args.split_credit_followup:
+        from stable_reward_split_credit import SPLIT_BONUS_CREDIT
+        from stable_reward_target_frame import TARGET_FRAME
+
+        protocol["scoring_variants"] = SPLIT_CREDIT_ARMS
+        protocol["research_target_frame"] = dict.fromkeys(SPLIT_CREDIT_ARMS, TARGET_FRAME)
+        protocol["research_split_bonus_credit"] = dict.fromkeys(("split_credit_only", "split_credit_and_bonuses"),
+                                                                SPLIT_BONUS_CREDIT)
+    if args.lateral_impulse_followup:
+        from stable_reward_lateral_monitor import LATERAL_IMPULSE_TRAINING
+        from stable_reward_split_credit import SPLIT_BONUS_CREDIT
+        from stable_reward_target_frame import TARGET_FRAME
+
+        protocol["scoring_variants"] = LATERAL_IMPULSE_ARMS
+        protocol["research_target_frame"] = dict.fromkeys(LATERAL_IMPULSE_ARMS, TARGET_FRAME)
+        protocol["research_split_bonus_credit"] = dict.fromkeys(LATERAL_IMPULSE_ARMS, SPLIT_BONUS_CREDIT)
+        protocol["research_lateral_impulse_training"] = dict.fromkeys(("lateral_only", "lateral_and_bonuses"),
+                                                                    LATERAL_IMPULSE_TRAINING)
+    if args.taper_credit_followup:
+        from stable_reward_split_credit import SPLIT_BONUS_CREDIT, UNDISCOUNTED_SPLIT_BONUS_CREDIT
+        from stable_reward_taper_monitor import STATE_FEEDBACK_TAPER
+        from stable_reward_target_frame import TARGET_FRAME
+
+        protocol["scoring_variants"] = TAPER_CREDIT_ARMS
+        protocol["research_target_frame"] = dict.fromkeys(TAPER_CREDIT_ARMS, TARGET_FRAME)
+        protocol["research_state_feedback_taper"] = dict.fromkeys(TAPER_CREDIT_ARMS, STATE_FEEDBACK_TAPER)
+        protocol["research_split_bonus_credit"] = {
+            **dict.fromkeys(("baseline", "default_bonuses"), SPLIT_BONUS_CREDIT),
+            **dict.fromkeys(("undiscounted_only", "undiscounted_and_bonuses"), UNDISCOUNTED_SPLIT_BONUS_CREDIT),
+        }
+    return protocol
+
+
+def train_trial(registry, source, source_config, reference, config, label, protocol_hash, research):
+    trial_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-ppo-{uuid4().hex[:10]}"
+    run = registry.run_path(trial_id)
+    run.mkdir()
+    record(run / "configuration.json", config)
+    origin = {
+        "source_run_id": source.name, "source_checkpoint_id": reference["checkpoint_id"],
+        "source_step": reference["step"], "source_model_sha256": reference["model_sha256"],
+        "source_configuration_sha256": reference["configuration_sha256"],
+        "weight_initialization": "weights", "inherit_curriculum_stage": False,
+        "research_schedule": SCHEDULE, "protocol_sha256": protocol_hash, "ready": True,
+        **research,
+    }
+    record(run / "fork.json", origin)
+    registry.create(trial_id, config, fork=origin, metadata={"display_name": label})
+    registry.record_process(trial_id, 1, os.getpid())
+    seeds = training_seeds(config["seed"], 1)
+    step = episodes = 0
+
+    def save(model):
+        _flush_rewards(run, 1, monitor)
+        entry = publish_checkpoint(run, config, model, 1, episodes, fork=origin)
+        if entry["step"] == 0:
+            registry.finalize_fork(trial_id, 1, config, entry, origin)
+        else:
+            registry.event(trial_id, 1, {"type": "checkpoint", **entry})
+
+    try:
+        resolved = resolve_frozen_configuration(config)
+        physics = PositionYawEnv(configuration=resolved, task=config["goal_task_v2"])
+        if "research_angular_shaping" in research:
+            monitor = AngularSignalMonitor(physics, research["research_angular_shaping"])
+        elif "research_impulse_training" in research:
+            from stable_reward_impulse_monitor import ImpulseTrainingMonitor
+
+            monitor = ImpulseTrainingMonitor(physics, research["research_impulse_training"], config["seed"])
+        elif "research_lateral_impulse_training" in research:
+            from stable_reward_lateral_monitor import LateralImpulseMonitor
+
+            monitor = LateralImpulseMonitor(physics, research["research_lateral_impulse_training"], config["seed"],
+                                            research["research_target_frame"])
+        elif "research_state_feedback_taper" in research:
+            from stable_reward_taper_monitor import StateFeedbackMonitor
+
+            monitor = StateFeedbackMonitor(physics, frame_spec=research["research_target_frame"],
+                                           specification=research["research_state_feedback_taper"])
+        elif "research_target_frame" in research:
+            from stable_reward_target_frame import TargetFrameMonitor
+
+            monitor = TargetFrameMonitor(physics, research["research_target_frame"])
+        else:
+            monitor = _EpisodeMonitor(physics)
+        learner_env, model_type, model_options = monitor, ScheduledPPO, {}
+        if split_credit := research.get("research_split_bonus_credit"):
+            from stable_reward_split_credit import SplitBonusMonitor, SplitBonusPPO
+
+            learner_env = SplitBonusMonitor(monitor, split_credit)
+            model_type, model_options = SplitBonusPPO, {"split_credit": split_credit}
+        with closing(DummyVecEnv([lambda: learner_env])) as env:
+            model = model_type(config["policy"], env, device="cpu", seed=seeds["policy_seed"],
+                               policy_kwargs={"net_arch": config["net_arch"]},
+                               **config["hyperparameters"], **model_options)
+            env.env_method("seed_sampler", seeds["environment_seed"])
+            env._reset_seeds()
+            restore_fork_weights(source, source_config, reference["checkpoint_id"], model,
+                                 model_sha256=reference["model_sha256"])
+            save(model)
+            print(f"{label} {trial_id} started", flush=True)
+            while step < config["steps"]:
+                model.learn(total_timesteps=SHARED["n_steps"], reset_num_timesteps=False)
+                step += SHARED["n_steps"]
+                if step != model.num_timesteps or step != monitor.total_steps:
+                    raise RuntimeError("The research PPO did not collect a complete scheduled rollout.")
+                buffer = model.rollout_buffer
+                for row, phase, scale, old_log_prob in zip(
+                    monitor.reward_trace[-SHARED["n_steps"]:], buffer.episode_steps.ravel(),
+                    buffer.exploration_scales.ravel(), buffer.log_probs.ravel(), strict=True,
+                ):
+                    if int(phase) != row["decision_step"] - 1 or not isfinite(old_log_prob):
+                        raise RuntimeError("The noise phase or likelihood does not match the physics trace.")
+                    row.update(exploration_episode_step=int(phase), exploration_std_multiplier=float(scale),
+                               exploration_old_log_probability=float(old_log_prob))
+                for sample in monitor.opened:
+                    registry.event(trial_id, 1, {"type": "episode_open", "sample": sample})
+                monitor.opened.clear()
+                episodes += len(monitor.completed)
+                registry.event(trial_id, 1, {"type": "progress", "step": step, "updates": model._n_updates,
+                                            "episode_count": episodes, "episodes": monitor.completed,
+                                            "current_episode": monitor.current_episode, "metrics": _metrics(model), **seeds})
+                monitor.completed.clear()
+                if step % config["checkpoint_interval"] == 0 or step == config["steps"]:
+                    save(model)
+                elif len(monitor.reward_trace) >= 4096:
+                    _flush_rewards(run, 1, monitor)
+        registry.finish(trial_id, 1, "completed", step)
+    except (Exception, KeyboardInterrupt) as exc:
+        registry.finish(trial_id, 1, "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed", step, str(exc))
+        raise
+    return trial_id
+
+
+def completed_trial(registry, label, config):
+    with registry.connect() as db:
+        rows = db.execute("""SELECT r.id, r.config FROM runs r JOIN run_metadata m ON m.run_id=r.id
+                              WHERE m.display_name=? AND r.status='completed'""", (label,)).fetchall()
+    if rows:
+        if len(rows) != 1 or json.loads(rows[0]["config"]) != config:
+            raise ValueError(f"Ambiguous saved trial: {label}")
+        return rows[0]["id"]
+    return None
+
+
+def execute(root, source, source_config, reference, protocol, args):
+    registry = experiment_registry(root)
+    protocol_file = root / "protocol.json"
+    if args.resume:
+        registry.reconcile()
+    else:
+        COMMON["copy_source"](registry, source, source_config, reference)
+        record(protocol_file, protocol)
+    protocol_hash = sha256(protocol_file.read_bytes()).hexdigest()
+    copy_path = registry.run_path(source.name)
+    if verify_fork_checkpoint(copy_path, source_config, reference["checkpoint_id"]) != reference:
+        raise ValueError("The copied research source does not match the verified original.")
+    trial_file = root / "trials.json"
+    results = json.loads(trial_file.read_text()) if trial_file.exists() else {}
+    for seed in args.train_seeds:
+        trials = results.setdefault(str(seed), {})
+        for arm, scoring in protocol["scoring_variants"].items():
+            label = f"{arm} · {seed}"
+            changes = {"cpu_threads": 1, "checkpoint_interval": min(args.steps, 32768), "hyperparameters": SHARED,
+                       "goal_task_v2": {"max_episode_steps": 500, "curriculum": {"max_stage": "A"},
+                                        "success": STRICT, "scoring": scoring}}
+            config = freeze_fork_config(source_config, steps=args.steps, seed=seed, changes=changes)
+            research = {key: protocol[key][arm] for key in RESEARCH_FIELDS if arm in protocol.get(key, {})}
+            trial_id = completed_trial(registry, label, config)
+            if trial_id is None:
+                trial_id = train_trial(registry, copy_path, source_config, reference, config, label, protocol_hash, research)
+            path = registry.run_path(trial_id)
+            checkpoint_id = f"00000001-{args.steps:012d}"
+            verified = verify_fork_checkpoint(path, config, checkpoint_id)
+            if any(key in protocol for key in RESEARCH_FIELDS):
+                manifest = json.loads((path / verified["path"] / "manifest.json").read_text())
+                origin = manifest["fork"]
+                stored = {key: origin[key] for key in RESEARCH_FIELDS if key in origin}
+                if stored != research or origin["protocol_sha256"] != protocol_hash:
+                    raise ValueError(f"The completed checkpoint has a different research configuration: {label}")
+            if arm in trials:
+                cached = trials[arm]
+                if (cached["run_id"], cached["config_sha256"], cached["model_sha256"], cached["checkpoint"]) != (
+                    trial_id, verified["configuration_sha256"], verified["model_sha256"], verified["path"],
+                ):
+                    raise ValueError(f"The completed checkpoint no longer matches: {label}")
+                continue
+            wrap_evaluator = None
+            if "research_state_feedback_taper" in research:
+                from stable_reward_taper_monitor import StateFeedbackMonitor
+
+                wrap_evaluator = partial(StateFeedbackMonitor, frame_spec=research["research_target_frame"],
+                                         specification=research["research_state_feedback_taper"])
+            elif "research_target_frame" in research:
+                from stable_reward_target_frame import TargetFrameMonitor
+
+                wrap_evaluator = partial(TargetFrameMonitor, spec=research["research_target_frame"])
+            trials[arm] = {"run_id": trial_id, **COMMON["evaluate"](
+                path, config, checkpoint_id, args.eval_seeds, STRICT, wrap_evaluator=wrap_evaluator,
+            )}
+            record(trial_file, results)
+            print(f"{label} {trials[arm]['evaluations']['source_strict']['overall']}", flush=True)
+    if verify_fork_checkpoint(source, source_config, reference["checkpoint_id"]) != reference:
+        raise ValueError("The original source changed during the study.")
+    comparison = COMMON["compare"](results, protocol["scoring_variants"])
+    if args.dose_followup:
+        comparison["default_vs_small_bonus"] = COMMON["compare"](
+            results, ("early_and_hover", "default_bonuses"), reference_arm="early_and_hover",
+        )
+    if "research_angular_shaping" in protocol:
+        comparison["bonus_effect_with_angular_signal"] = COMMON["compare"](
+            results, ("angular_only", "angular_and_bonuses"), reference_arm="angular_only",
+        )
+    if args.impulse_training_followup:
+        comparison["bonus_effect_with_impulse_training"] = COMMON["compare"](
+            results, ("impulse_only", "impulse_and_bonuses"), reference_arm="impulse_only",
+        )
+    if args.target_frame_followup:
+        comparison["bonus_effect_with_target_frame"] = COMMON["compare"](
+            results, ("target_frame_only", "target_frame_and_bonuses"), reference_arm="target_frame_only",
+        )
+    if args.split_credit_followup:
+        comparison["bonus_effect_with_split_credit"] = COMMON["compare"](
+            results, ("split_credit_only", "split_credit_and_bonuses"), reference_arm="split_credit_only",
+        )
+    if args.lateral_impulse_followup:
+        comparison["bonus_effect_with_lateral_impulse_training"] = COMMON["compare"](
+            results, ("lateral_only", "lateral_and_bonuses"), reference_arm="lateral_only",
+        )
+    if args.taper_credit_followup:
+        comparison["bonus_effect_with_undiscounted_credit"] = COMMON["compare"](
+            results, ("undiscounted_only", "undiscounted_and_bonuses"), reference_arm="undiscounted_only",
+        )
+    record(root / "comparison.json", comparison)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--source-dir", type=Path, required=True)
+    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--steps", type=int, default=65536)
+    study = parser.add_mutually_exclusive_group()
+    study.add_argument("--dose-followup", action="store_true", help="add the default 5-point/10-point bonus arm")
+    study.add_argument("--angular-signal-followup", action="store_true",
+                       help="cross the standalone near-target learning cost with the default terminal bonus")
+    study.add_argument("--late-angular-signal-followup", action="store_true",
+                       help="cross the late-phase near-target learning cost with the default terminal bonus")
+    study.add_argument("--impulse-training-followup", action="store_true",
+                       help="cross randomized simulated disturbances with the default terminal bonus")
+    study.add_argument("--target-frame-followup", action="store_true",
+                       help="cross fixed per-episode target-yaw observations with the default terminal bonus")
+    study.add_argument("--split-credit-followup", action="store_true",
+                       help="cross finite-horizon bonus credit with the default bonus in the target frame")
+    study.add_argument("--lateral-impulse-followup", action="store_true",
+                       help="cross target-relative lateral impulse training with terminal bonuses and split credit")
+    study.add_argument("--taper-credit-followup", action="store_true",
+                       help="cross bonus discount and terminal bonuses with fixed state-feedback taper")
+    parser.add_argument("--train-seeds", nargs="+", type=int, default=[419, 683])
+    parser.add_argument("--eval-seeds", nargs="+", type=int, default=[9601, 9602, 9603, 9604, 9605])
+    parser.add_argument("--resume", action="store_true", help="reuse completed trials; keep interrupted trials as evidence")
+    parser.add_argument("--plan-only", action="store_true")
+    args = parser.parse_args()
+    root = args.data_dir.resolve()
+    if Path("/mnt/neuroflight-data") not in root.parents:
+        parser.error("--data-dir must be below /mnt/neuroflight-data")
+    if not 0 < args.steps < 2**32 or args.steps % SHARED["n_steps"]:
+        parser.error("--steps must be a positive multiple of 1024")
+    if any(len(values) != len(set(values)) or any(not 0 <= value < 2**32 for value in values)
+           for values in (args.train_seeds, args.eval_seeds)):
+        parser.error("use distinct unsigned 32-bit seeds")
+    if len(args.eval_seeds) > 15:
+        parser.error("use at most 15 evaluation seeds")
+    source, config, reference = COMMON["source_checkpoint"](args.source_dir, args.checkpoint)
+    protocol = plan(source, config, reference, args)
+    if args.plan_only:
+        print(json.dumps(protocol, ensure_ascii=False, indent=2, allow_nan=False))
+        return
+    with training_slot():
+        if args.resume:
+            if json.loads((root / "protocol.json").read_text()) != protocol:
+                parser.error("the saved protocol differs from the requested protocol")
+        elif root.exists() and any(root.iterdir()):
+            parser.error("use a fresh --data-dir or --resume")
+        affinity = os.sched_getaffinity(0)
+        os.sched_setaffinity(0, {min(affinity)})
+        try:
+            with _training_threads(1):
+                execute(root, source, config, reference, protocol, args)
+        finally:
+            os.sched_setaffinity(0, affinity)
+
+
+if __name__ == "__main__":
+    main()

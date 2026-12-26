@@ -1,0 +1,33 @@
+{
+  "max_episode_steps": 5700,
+  "trajectory": {
+    "version": "trajectory-v1",
+    "variant": "velocity",
+    "settle_steps": 100,
+    "rmse_m": 0.5,
+    "peak_m": 1.0,
+    "waypoint_m": 0.3,
+    "velocity_weight": 0.1,
+    "stages": [
+      {
+        "shape": "line",
+        "span_m": 1.0,
+        "segment_steps": 300,
+        "repeats": 1
+      },
+      {
+        "shape": "line",
+        "span_m": 2.0,
+        "segment_steps": 350,
+        "repeats": 2
+      },
+      {
+        "shape": "circle",
+        "span_m": 5.0,
+        "segment_steps": 4800,
+        "repeats": 1
+      }
+    ],
+    "circle_placement": "centered"
+  }
+}

@@ -1,0 +1,150 @@
+import { useEffect, useRef, useState } from 'react'
+import { chartAxes } from './chartAxes.ts'
+
+export type Point = { x: number; y: number; segment: string }
+
+export type ChartMarker = { x: number; label: string; segment?: string }
+
+export function MetricChart({ series, label, color, xDomain, yDomain, reference, dots,
+  markers = [], unit }: {
+  series: Point[]; label: string; color?: string; xDomain?: [number, number]; yDomain?: [number, number]
+  reference?: number; dots?: boolean; markers?: ChartMarker[]; unit?: string
+}) {
+  const chart = useRef<HTMLCanvasElement>(null)
+  const [hover, setHover] = useState<Point | null>(null)
+  const plot = useRef<{ left: number; right: number; minX: number; maxX: number } | null>(null)
+  useEffect(() => {
+    const canvas = chart.current
+    if (canvas === null || series.length === 0) return
+    function paint() {
+      if (canvas === null) return
+      const width = canvas.clientWidth
+      const height = canvas.clientHeight
+      if (width < 64 || height < 64) return
+      const ratio = Math.min(window.devicePixelRatio || 1, 2)
+      canvas.width = width * ratio
+      canvas.height = height * ratio
+      const context = canvas.getContext('2d')
+      if (!context) return
+      context.scale(ratio, ratio)
+      let minX = Number.POSITIVE_INFINITY, maxX = Number.NEGATIVE_INFINITY
+      let minY = Number.POSITIVE_INFINITY, maxY = Number.NEGATIVE_INFINITY
+      for (const point of series) {
+        minX = Math.min(minX, point.x)
+        maxX = Math.max(maxX, point.x)
+        minY = Math.min(minY, point.y)
+        maxY = Math.max(maxY, point.y)
+      }
+      if (xDomain) [minX, maxX] = xDomain
+      if (yDomain) [minY, maxY] = yDomain
+      if (reference !== undefined) {
+        minY = Math.min(minY, reference)
+        maxY = Math.max(maxY, reference)
+      }
+      if (maxX === minX) maxX += 1
+      if (maxY === minY) {
+        const margin = Math.max(Math.abs(maxY) * 0.1, 1)
+        minY -= margin
+        maxY += margin
+      }
+      context.font = '10px monospace'
+      const axes = chartAxes(width, minY, maxY, text => context.measureText(text).width)
+      const graph = { left: axes.left, right: axes.right, top: 11, bottom: height - 22 }
+      plot.current = { left: graph.left, right: graph.right, minX, maxX }
+      const theme = getComputedStyle(canvas)
+      const accent = color ?? theme.getPropertyValue('--accent').trim()
+      const px = (x: number) => graph.left + (graph.right - graph.left) * (x - minX) / (maxX - minX)
+      const py = (y: number) => graph.bottom - (graph.bottom - graph.top) * (y - minY) / (maxY - minY)
+      context.textBaseline = 'middle'
+      context.textAlign = 'right'
+      context.fillStyle = theme.getPropertyValue('--muted').trim()
+      context.strokeStyle = theme.getPropertyValue('--line').trim()
+      context.lineWidth = 1
+      for (const { value, text } of axes.ticks) {
+        context.beginPath()
+        context.moveTo(graph.left, py(value))
+        context.lineTo(graph.right, py(value))
+        context.stroke()
+        context.fillText(text, axes.labelX, py(value), axes.labelWidth)
+      }
+      context.textAlign = 'left'
+      context.fillText(minX.toLocaleString('zh-CN', { maximumFractionDigits: 1 }), graph.left, height - 8, axes.xLabelWidth)
+      context.textAlign = 'right'
+      context.fillText(maxX.toLocaleString('zh-CN', { maximumFractionDigits: 1 }), graph.right, height - 8, axes.xLabelWidth)
+      if (reference !== undefined) {
+        context.save()
+        context.strokeStyle = '#94620a'
+        context.setLineDash([5, 4])
+        context.beginPath()
+        context.moveTo(graph.left, py(reference))
+        context.lineTo(graph.right, py(reference))
+        context.stroke()
+        context.restore()
+      }
+      context.save()
+      context.beginPath()
+      context.rect(graph.left, graph.top, graph.right - graph.left, graph.bottom - graph.top)
+      context.clip()
+      for (const mark of markers) {
+        if (mark.x < minX || mark.x > maxX) continue
+        context.strokeStyle = accent
+        context.globalAlpha = .45
+        context.setLineDash([3, 3])
+        context.beginPath()
+        context.moveTo(px(mark.x), graph.top)
+        context.lineTo(px(mark.x), graph.bottom)
+        context.stroke()
+      }
+      context.setLineDash([])
+      context.globalAlpha = 1
+      context.strokeStyle = accent
+      context.fillStyle = accent
+      context.lineWidth = 2
+      if (!dots) {
+        let segment: string | null = null
+        for (const point of series) {
+          const x = px(point.x), y = py(point.y)
+          if (point.segment !== segment) {
+            if (segment !== null) context.stroke()
+            context.beginPath()
+            context.moveTo(x, y)
+            segment = point.segment
+          } else {
+            context.lineTo(x, y)
+          }
+        }
+        context.stroke()
+      }
+      for (const point of dots ? series : series.slice(-1)) {
+        context.beginPath()
+        context.arc(px(point.x), py(point.y), 3, 0, 2 * Math.PI)
+        context.fill()
+      }
+      context.restore()
+    }
+    const observer = new ResizeObserver(paint)
+    observer.observe(canvas)
+    paint()
+    return () => observer.disconnect()
+  }, [series, color, xDomain, yDomain, reference, dots, markers])
+
+  const currentCourse = hover && markers.filter(mark => mark.x <= hover.x && mark.label.includes('阶段')).at(-1)
+  return series.length > 0
+    ? <div className="chart-plot">
+      <canvas className="metric-chart" ref={chart} role="img" aria-label={label}
+        onPointerLeave={() => setHover(null)}
+        onPointerMove={event => {
+          if (!plot.current) return
+          const { left, right, minX, maxX } = plot.current
+          const at = event.clientX - event.currentTarget.getBoundingClientRect().left
+          const x = minX + (maxX - minX) * (at - left) / (right - left)
+          setHover(series.reduce((closest, point) => Math.abs(point.x - x) < Math.abs(closest.x - x) ? point : closest))
+        }} />
+      {hover && <output className="chart-hover">
+        {hover.x.toLocaleString('zh-CN', {maximumFractionDigits: 1})}
+        {' · '}{hover.y.toLocaleString('zh-CN', {maximumFractionDigits: 4})} {unit}
+        {currentCourse && ' · ' + currentCourse.label}
+      </output>}
+    </div>
+    : <div className="empty-chart">暂无{label}记录</div>
+}

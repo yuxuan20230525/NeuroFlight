@@ -1,0 +1,1036 @@
+#!/usr/bin/env python3
+"""Evaluate completed reward trials on a new paired calm and disturbance panel."""
+
+import argparse
+from contextlib import closing
+from hashlib import sha256
+import json
+from math import isclose
+from pathlib import Path
+from statistics import fmean
+from zipfile import ZipFile
+
+import numpy as np
+import pybullet as bullet
+from stable_baselines3.common.distributions import DiagGaussianDistribution
+import torch
+
+from neuroflight.envs.goal_v2 import PositionYawEnv
+from neuroflight.training.artifacts import MANIFEST_LIMIT_BYTES, read_local
+from neuroflight.training.checkpoints import config_sha256, restore_latest, verify_fork_checkpoint
+from neuroflight.training.managed import _model, _training_threads
+from neuroflight.training.managed_config import resolve_frozen_configuration
+
+
+SEEDS = (2001, 2002, 2003, 2004, 2005)
+TARGETS = (
+    ((-.12, .04, .93), .07),
+    ((.08, -.11, .99), .41),
+    ((.13, .02, 1.03), -.04),
+    ((-.04, -.08, 1.07), .58),
+    ((-.07, .12, .96), .17),
+)
+TERMINAL_SEEDS = (6001, 6002, 6003, 6004, 6005)
+TERMINAL_TARGETS = (
+    ((.064, -.093, 1.12), -.16),
+    ((-.146, .081, .95), .02),
+    ((.107, .116, 1.08), .21),
+    ((-.091, -.137, 1.03), .37),
+    ((.015, .155, .91), .53),
+)
+CREDIT_SEEDS = (8001, 8002, 8003, 8004, 8005)
+CREDIT_TARGETS = (
+    ((.112, -.067, 1.04), -.19),
+    ((-.123, .047, .94), -.035),
+    ((.042, .146, 1.13), .16),
+    ((-.052, -.158, 1.01), .34),
+    ((.151, .092, .97), .59),
+)
+EXPLORATION_SEEDS = (9301, 9302, 9303, 9304, 9305)
+EXPLORATION_TARGETS = (
+    ((.112, .042, .94), -.13),
+    ((-.066, -.139, 1.08), .04),
+    ((.036, .156, .99), .22),
+    ((-.144, .091, 1.14), .41),
+    ((.158, -.087, 1.02), .57),
+)
+SCHEDULE_SEEDS = (9701, 9702, 9703, 9704, 9705)
+SCHEDULE_TARGETS = (
+    ((.127, -.068, .96), -.15),
+    ((-.105, -.136, 1.07), .025),
+    ((.059, .146, 1.11), .19),
+    ((-.148, .093, 1.02), .365),
+    ((.153, .052, .92), .56),
+)
+SCHEDULE_DOSE_SEEDS = (9901, 9902, 9903, 9904, 9905)
+SCHEDULE_DOSE_TARGETS = (
+    ((.119, -.074, 1.06), -.17),
+    ((-.093, -.117, .93), .045),
+    ((.038, .164, 1.12), .175),
+    ((-.151, .086, 1.015), .37),
+    ((.147, .061, .97), .55),
+)
+ANGULAR_SIGNAL_SEEDS = (10201, 10202, 10203, 10204, 10205)
+ANGULAR_SIGNAL_TARGETS = (
+    ((.132, .079, 1.08), -.185),
+    ((-.091, .145, .945), .03),
+    ((.048, -.152, 1.125), .182),
+    ((-.151, -.071, 1.015), .369),
+    ((.151, -.048, .965), .562),
+)
+LATE_ANGULAR_SIGNAL_SEEDS = (10401, 10402, 10403, 10404, 10405)
+LATE_ANGULAR_SIGNAL_TARGETS = (
+    ((.109, -.086, 1.115), -.173),
+    ((-.117, .123, .925), .052),
+    ((.065, -.138, 1.09), .204),
+    ((-.139, -.056, 1.045), .391),
+    ((.156, .073, .975), .543),
+)
+IMPULSE_TRAINING_SEEDS = (10701, 10702, 10703, 10704, 10705)
+IMPULSE_TRAINING_TARGETS = (
+    ((.124, .091, 1.055), -.167),
+    ((-.108, -.119, .938), .064),
+    ((.073, -.149, 1.107), .218),
+    ((-.153, .062, 1.028), .403),
+    ((.145, -.043, .982), .549),
+)
+TARGET_FRAME_SEEDS = (11001, 11002, 11003, 11004, 11005)
+TARGET_FRAME_TARGETS = (
+    ((.137, -.079, 1.073), -.199),
+    ((-.104, .128, .934), .075),
+    ((.052, -.151, 1.116), .239),
+    ((-.146, -.054, 1.024), .426),
+    ((.155, .062, .976), .577),
+)
+SPLIT_CREDIT_SEEDS = (11201, 11202, 11203, 11204, 11205)
+SPLIT_CREDIT_TARGETS = (
+    ((.128, .106, 1.063), -.191),
+    ((-.117, -.092, .929), .058),
+    ((.084, -.158, 1.119), .229),
+    ((-.142, .073, 1.017), .409),
+    ((.148, -.041, .979), .566),
+)
+LATERAL_IMPULSE_SEEDS = (11401, 11402, 11403, 11404, 11405)
+LATERAL_IMPULSE_TARGETS = (
+    ((.118, -.104, 1.072), -.181),
+    ((-.122, .083, .941), .049),
+    ((.065, .169, 1.113), .231),
+    ((-.159, -.069, 1.027), .418),
+    ((.141, -.078, .972), .561),
+)
+TAPER_CREDIT_SEEDS = tuple(range(11901, 11911))
+TAPER_CREDIT_TARGETS = (
+    ((.109, -.127, 1.067), -.183),
+    ((-.126, .094, .942), -.071),
+    ((.046, .171, 1.109), .026),
+    ((-.162, -.054, 1.034), .119),
+    ((.137, -.096, .982), .207),
+    ((.092, .127, 1.078), .294),
+    ((-.141, .077, .951), .367),
+    ((.069, -.159, 1.122), .436),
+    ((-.103, -.126, 1.011), .511),
+    ((.151, .049, .969), .592),
+)
+DIRECTIONS = {"east": (1, 0, 0), "west": (-1, 0, 0), "north": (0, 1, 0), "south": (0, -1, 0)}
+ARMS = ("baseline", "position_only", "position_and_bonuses")
+FIRST_ROUND_ARMS = ("baseline", "position_only", "early_only", "hover_only", "early_and_hover")
+HOVER_ARMS = ("baseline", "hover_only")
+CREDIT_LAMBDAS = {"baseline": .95, "early_and_hover": .95, "baseline_lambda_1": 1., "early_and_hover_lambda_1": 1.}
+CREDIT_PAIRS = (
+    ("early_and_hover", "baseline"),
+    ("early_and_hover_lambda_1", "baseline_lambda_1"),
+    ("baseline_lambda_1", "baseline"),
+    ("early_and_hover_lambda_1", "early_and_hover"),
+)
+CREDIT_STRICT_SUCCESS = {"position_m": .01, "linear_speed_m_s": .01, "tilt_deg": .5, "yaw_error_deg": .5,
+                         "angular_speed_rad_s": .001, "hold_s": 1.}
+CREDIT_PILOT_SUCCESS = {**CREDIT_STRICT_SUCCESS, "linear_speed_m_s": .03, "yaw_error_deg": .75,
+                        "angular_speed_rad_s": .05}
+STRICT_HYPERPARAMETERS = {"learning_rate": 3e-6, "n_steps": 1024, "gae_lambda": 1.0}
+SCHEDULE_WEIGHTS = {
+    "baseline": {"position_weight": 1., "early_arrival_max": 0., "sustained_hover_max": 0.},
+    "early_and_hover": {"position_weight": 1., "early_arrival_max": .5, "sustained_hover_max": 1.},
+}
+SCHEDULE_DOSE_WEIGHTS = {
+    **SCHEDULE_WEIGHTS,
+    "default_bonuses": {"position_weight": 1., "early_arrival_max": 5., "sustained_hover_max": 10.},
+}
+ANGULAR_SIGNAL_WEIGHTS = {
+    "baseline": SCHEDULE_DOSE_WEIGHTS["baseline"],
+    "default_bonuses": SCHEDULE_DOSE_WEIGHTS["default_bonuses"],
+    "angular_only": SCHEDULE_DOSE_WEIGHTS["baseline"],
+    "angular_and_bonuses": SCHEDULE_DOSE_WEIGHTS["default_bonuses"],
+}
+ANGULAR_SHAPING = {"version": "near-target-transverse-rate-v1", "beta": .0005, "rate_threshold_rad_s": .001,
+                   "rate_scale_rad_s": .001, "full_within_m": .01, "fade_to_m": .03}
+LATE_ANGULAR_SHAPING = {**ANGULAR_SHAPING, "version": "near-target-late-transverse-rate-v1",
+                        "beta": .003, "rate_scale_rad_s": .003, "zero_through_step": 250, "full_from_step": 300}
+ANGULAR_SIGNAL_PAIRS = (
+    ("default_bonuses", "baseline"),
+    ("angular_and_bonuses", "angular_only"),
+    ("angular_only", "baseline"),
+    ("angular_and_bonuses", "default_bonuses"),
+)
+IMPULSE_TRAINING_WEIGHTS = {
+    "baseline": SCHEDULE_DOSE_WEIGHTS["baseline"],
+    "default_bonuses": SCHEDULE_DOSE_WEIGHTS["default_bonuses"],
+    "impulse_only": SCHEDULE_DOSE_WEIGHTS["baseline"],
+    "impulse_and_bonuses": SCHEDULE_DOSE_WEIGHTS["default_bonuses"],
+}
+IMPULSE_TRAINING_PAIRS = (
+    ("default_bonuses", "baseline"),
+    ("impulse_and_bonuses", "impulse_only"),
+    ("impulse_only", "baseline"),
+    ("impulse_and_bonuses", "default_bonuses"),
+)
+TARGET_FRAME_WEIGHTS = {
+    "baseline": SCHEDULE_DOSE_WEIGHTS["baseline"],
+    "default_bonuses": SCHEDULE_DOSE_WEIGHTS["default_bonuses"],
+    "target_frame_only": SCHEDULE_DOSE_WEIGHTS["baseline"],
+    "target_frame_and_bonuses": SCHEDULE_DOSE_WEIGHTS["default_bonuses"],
+}
+TARGET_FRAME_PAIRS = (
+    ("default_bonuses", "baseline"),
+    ("target_frame_and_bonuses", "target_frame_only"),
+    ("target_frame_only", "baseline"),
+    ("target_frame_and_bonuses", "default_bonuses"),
+    ("target_frame_and_bonuses", "baseline"),
+)
+SPLIT_CREDIT_WEIGHTS = {
+    "baseline": SCHEDULE_DOSE_WEIGHTS["baseline"],
+    "default_bonuses": SCHEDULE_DOSE_WEIGHTS["default_bonuses"],
+    "split_credit_only": SCHEDULE_DOSE_WEIGHTS["baseline"],
+    "split_credit_and_bonuses": SCHEDULE_DOSE_WEIGHTS["default_bonuses"],
+}
+SPLIT_CREDIT_PAIRS = (
+    ("split_credit_and_bonuses", "split_credit_only"),
+    ("default_bonuses", "baseline"),
+    ("split_credit_and_bonuses", "default_bonuses"),
+    ("split_credit_only", "baseline"),
+)
+LATERAL_IMPULSE_WEIGHTS = {
+    "baseline": SCHEDULE_DOSE_WEIGHTS["baseline"],
+    "default_bonuses": SCHEDULE_DOSE_WEIGHTS["default_bonuses"],
+    "lateral_only": SCHEDULE_DOSE_WEIGHTS["baseline"],
+    "lateral_and_bonuses": SCHEDULE_DOSE_WEIGHTS["default_bonuses"],
+}
+LATERAL_IMPULSE_PAIRS = (
+    ("default_bonuses", "baseline"),
+    ("lateral_and_bonuses", "lateral_only"),
+    ("lateral_only", "baseline"),
+    ("lateral_and_bonuses", "default_bonuses"),
+)
+TAPER_CREDIT_WEIGHTS = {
+    "baseline": SCHEDULE_DOSE_WEIGHTS["baseline"],
+    "default_bonuses": SCHEDULE_DOSE_WEIGHTS["default_bonuses"],
+    "undiscounted_only": SCHEDULE_DOSE_WEIGHTS["baseline"],
+    "undiscounted_and_bonuses": SCHEDULE_DOSE_WEIGHTS["default_bonuses"],
+}
+TAPER_CREDIT_PAIRS = (
+    ("default_bonuses", "baseline"),
+    ("undiscounted_and_bonuses", "undiscounted_only"),
+    ("undiscounted_only", "baseline"),
+    ("undiscounted_and_bonuses", "default_bonuses"),
+)
+RESEARCH_FIELDS = ("research_angular_shaping", "research_impulse_training", "research_target_frame",
+                   "research_split_bonus_credit", "research_lateral_impulse_training", "research_state_feedback_taper")
+IMPULSE_TRAINING_METRICS = ("confirmed", "post_impulse_holds", "post_impulse_reconfirmations")
+NOISE_SCHEDULE = {"version": "episode-gaussian-linear-v1", "start_step": 100, "end_step": 250,
+                  "end_multiplier": 1 / 64}
+BANDS = ("near", "middle", "far")
+NOISE_SALT = 0x4E465350
+SAMPLE_FIELDS = (
+    "initial_position_m", "initial_rpy_rad", "initial_linear_velocity_world_m_s",
+    "initial_angular_velocity_body_rad_s", "target_position_m", "target_yaw_rad", "sample_seeds",
+)
+IMPULSE_TIME_S = 5.0
+DELTA_V_M_S = .10
+
+
+def probes(distances, seeds=SEEDS, targets=TARGETS):
+    for seed, (target, yaw) in zip(seeds, targets, strict=True):
+        for band, distance in distances.items():
+            for direction, axis in DIRECTIONS.items():
+                yield {
+                    "seed": seed, "band": band, "direction": direction,
+                    "reset": {
+                        "initial_position_m": [value + distance * delta for value, delta in zip(target, axis, strict=True)],
+                        "target_position_m": list(target), "target_yaw_rad": yaw,
+                        "initial_linear_velocity_world_m_s": [0, 0, 0], "perturb_initial_state": True,
+                    },
+                }
+
+
+def target_frame_probes(distances, seeds, targets):
+    direction_names = {axis: name for name, axis in DIRECTIONS.items()}
+    for probe in probes(distances, seeds, targets):
+        parity = seeds.index(probe["seed"]) + BANDS.index(probe["band"])
+        x, y, _ = DIRECTIONS[probe["direction"]]
+        axis = (-y, x, 0) if parity % 2 == 0 else (y, -x, 0)
+        yield {**probe, "impulse_direction": direction_names[axis]}
+
+
+def paired_gaussian(probe, train_seed, steps, action_std):
+    seed = [NOISE_SALT, train_seed, probe["seed"], BANDS.index(probe["band"]), tuple(DIRECTIONS).index(probe["direction"])]
+    generator = np.random.Generator(np.random.PCG64(np.random.SeedSequence(seed)))
+    normal = generator.standard_normal((steps, *action_std.shape), dtype=np.float32)
+    return normal * action_std, {
+        "seed_words": seed, "standard_gaussian_sha256": sha256(normal.astype("<f4").tobytes()).hexdigest(),
+    }
+
+
+def action_with_noise(model, observation, delta):
+    tensor, _ = model.policy.obs_to_tensor(observation)
+    mean = model.policy.get_distribution(tensor).mode().cpu().numpy()[0]
+    return np.clip(mean + delta, model.action_space.low, model.action_space.high)
+
+
+def rollout(model, env, probe, *, disturbed, noise=None, delta_v_m_s=DELTA_V_M_S, target_frame=None,
+            state_feedback_taper=None):
+    observation, reset_info = env.reset(seed=probe["seed"], options=probe["reset"])
+    dt = env.control_dt_s
+    impulse_after = round(IMPULSE_TIME_S / dt)
+    duration = env.max_episode_steps * dt
+    if not isclose(impulse_after * dt, IMPULSE_TIME_S) or not 0 < IMPULSE_TIME_S < duration:
+        raise ValueError("The impulse must be on the control grid and before the horizon.")
+    recovery = None
+    applied = False
+    confirmed_before_impulse = False
+    for index in range(env.max_episode_steps):
+        if disturbed and index == impulse_after:
+            simulation = env._sim
+            client = simulation._open_client()
+            linear, angular = bullet.getBaseVelocity(simulation._body, physicsClientId=client)
+            axis = DIRECTIONS[probe.get("impulse_direction", probe["direction"])]
+            perturbed = [velocity + delta_v_m_s * component for velocity, component in zip(linear, axis, strict=True)]
+            bullet.resetBaseVelocity(simulation._body, linearVelocity=perturbed,
+                                     angularVelocity=angular, physicsClientId=client)
+            observation = env._observation(simulation.snapshot())
+            applied = True
+        actor_observation = observation
+        if target_frame is not None:
+            transform, spec = target_frame
+            actor_observation = transform(observation, probe["reset"]["target_yaw_rad"], spec)
+        if state_feedback_taper is not None:
+            taper, taper_spec = state_feedback_taper
+            actor_observation = taper(actor_observation, specification=taper_spec)
+        if noise is None:
+            action = model.predict(actor_observation, deterministic=True)[0]
+        else:
+            action = action_with_noise(model, actor_observation, noise[index])
+        observation, _, terminated, truncated, info = env.step(action)
+        decision = index + 1
+        if decision == impulse_after:
+            confirmed_before_impulse = env._stable_confirmation_step is not None
+        if applied and recovery is None and min(decision - impulse_after, env._joint_streak) >= env._hold_steps:
+            recovery = (decision - impulse_after) * dt
+        if terminated or truncated:
+            episode = info["episode_metrics"]
+            return {
+                **{key: probe[key] for key in ("seed", "band", "direction")},
+                **({"impulse_direction": probe["impulse_direction"]} if "impulse_direction" in probe else {}),
+                "initial_sample": {key: reset_info["episode_sample"][key] for key in SAMPLE_FIELDS},
+                **{key: episode[key] for key in (
+                    "stable_confirmation_s", "first_stable_start_s", "tail_stable_s", "task_success",
+                    "position_rmse_m", "overshoot_m", "steady_state_error_m", "position_success",
+                    "linear_speed_success", "tilt_success", "yaw_success", "angular_speed_success",
+                )},
+                "confirmed_before_impulse": confirmed_before_impulse,
+                "impulse_applied": applied, "post_impulse_hold_delay_s": recovery,
+                "end_reason": info["end_reason"], "episode_duration_s": info["time_s"],
+            }
+    raise RuntimeError("Evaluation did not stop at the frozen horizon.")
+
+
+def summarize(episodes, duration, *, disturbed):
+    result = {
+        "episodes": len(episodes),
+        "confirmed": sum(row["stable_confirmation_s"] is not None for row in episodes),
+        "task_success_rate": fmean(row["task_success"] for row in episodes),
+        "mean_confirmation_s_censored": fmean(
+            duration if row["stable_confirmation_s"] is None else row["stable_confirmation_s"] for row in episodes
+        ),
+        **{f"mean_{key}": fmean(row[key] for row in episodes)
+           for key in ("tail_stable_s", "position_rmse_m", "overshoot_m", "steady_state_error_m")},
+        "single_gate_success_counts": {name: sum(row[f"{name}_success"] for row in episodes)
+                                       for name in ("position", "linear_speed", "tilt", "yaw", "angular_speed")},
+    }
+    if disturbed:
+        result.update(
+            impulses_applied=sum(row["impulse_applied"] for row in episodes),
+            confirmed_before_impulse=sum(row["confirmed_before_impulse"] for row in episodes),
+            post_impulse_holds=sum(row["post_impulse_hold_delay_s"] is not None for row in episodes),
+            post_impulse_reconfirmations=sum(row["confirmed_before_impulse"] and row["post_impulse_hold_delay_s"] is not None
+                                           for row in episodes),
+            mean_post_impulse_hold_delay_s_censored=fmean(
+                duration - IMPULSE_TIME_S if row["post_impulse_hold_delay_s"] is None else row["post_impulse_hold_delay_s"]
+                for row in episodes
+            ),
+        )
+    return result
+
+
+def evaluate_conditions(model, env, panel, distances, *, delta_v_m_s, noises=None, target_frame=None,
+                        state_feedback_taper=None, directions=False):
+    duration = env.control_dt_s * env.max_episode_steps
+    evaluated = {}
+    for mode in ("calm", "impulse"):
+        disturbed = mode == "impulse"
+        if noises is None:
+            episodes = [rollout(model, env, probe, disturbed=disturbed, delta_v_m_s=delta_v_m_s,
+                                target_frame=target_frame, state_feedback_taper=state_feedback_taper) for probe in panel]
+        else:
+            episodes = [
+                {**rollout(model, env, probe, disturbed=disturbed, noise=delta, delta_v_m_s=delta_v_m_s,
+                           target_frame=target_frame, state_feedback_taper=state_feedback_taper),
+                 "action_noise": provenance}
+                for probe, (delta, provenance) in zip(panel, noises, strict=True)
+            ]
+
+        def by_key(key, groups):
+            return {value: summarize([row for row in episodes if row[key] == value], duration, disturbed=disturbed)
+                    for value in groups}
+
+        evaluated[mode] = {
+            "overall": summarize(episodes, duration, disturbed=disturbed),
+            "by_distance": by_key("band", distances),
+            "episodes": episodes,
+        }
+        if directions:
+            evaluated[mode]["by_direction"] = by_key("direction", DIRECTIONS)
+        if disturbed and "impulse_direction" in panel[0]:
+            evaluated[mode]["by_impulse_direction"] = by_key("impulse_direction", DIRECTIONS)
+    for calm, impulse in zip(evaluated["calm"]["episodes"], evaluated["impulse"]["episodes"], strict=True):
+        if (calm["initial_sample"] != impulse["initial_sample"]
+                or calm["confirmed_before_impulse"] != impulse["confirmed_before_impulse"]):
+            raise RuntimeError("Calm and impulse cases diverged before the impulse.")
+    return evaluated
+
+
+def scheduled_source(study, protocol):
+    source = Path(protocol["source"]).resolve(strict=True)
+    source_copy = study / "experiments" / source.name
+    if Path("/mnt/neuroflight-data") not in source.parents or source_copy.is_symlink():
+        raise ValueError("The study source must be under the local simulation data directory.")
+    expected = protocol["source_checkpoint"], protocol["source_config_sha256"], protocol["source_model_sha256"]
+    for run in (source, source_copy):
+        config = json.loads((run / "configuration.json").read_text())
+        verified = verify_fork_checkpoint(run, config, Path(expected[0]).name)
+        if tuple(verified[key] for key in ("path", "configuration_sha256", "model_sha256")) != expected:
+            raise ValueError(f"The shared source checkpoint did not match the frozen study: {run}.")
+    return {"path": str(source_copy / expected[0]), "step": verified["step"],
+            "configuration_sha256": expected[1], "model_sha256": expected[2]}, source_copy / expected[0] / "model.zip"
+
+
+def verify_schedule_initialization(run, config, source_model):
+    baseline = verify_fork_checkpoint(run, config, "00000001-000000000000")
+    with ZipFile(source_model) as source, ZipFile(run / baseline["path"] / "model.zip") as candidate:
+        with source.open("policy.pth") as state:
+            original = torch.load(state, map_location="cpu", weights_only=True)
+        with candidate.open("policy.pth") as state:
+            initial = torch.load(state, map_location="cpu", weights_only=True)
+    if baseline["step"] != 0 or original.keys() != initial.keys() or any(
+        original[key].dtype != initial[key].dtype or not torch.equal(original[key], initial[key]) for key in original
+    ):
+        raise ValueError(f"The initial actor, critic, or base standard deviation differs from the study source: {run.name}.")
+    return {key: baseline[key] for key in ("path", "step", "configuration_sha256", "model_sha256")}
+
+
+def verify_research_lineage(run, protocol, protocol_hash, arm, initial_path, final_path, fields, source_step):
+    expected = {
+        "source_run_id": Path(protocol["source"]).name,
+        "source_checkpoint_id": Path(protocol["source_checkpoint"]).name,
+        "source_step": source_step,
+        "source_model_sha256": protocol["source_model_sha256"],
+        "source_configuration_sha256": protocol["source_config_sha256"],
+        "weight_initialization": "weights", "inherit_curriculum_stage": False,
+        "research_schedule": protocol["exploration_schedule"], "protocol_sha256": protocol_hash, "ready": True,
+    }
+    if isinstance(fields, str):
+        fields = (fields,)
+    treatments = {field: protocol[field].get(arm) for field in fields}
+    expected.update({field: spec for field, spec in treatments.items() if spec is not None})
+    files = (run / "fork.json", initial_path / "manifest.json", final_path / "manifest.json")
+    hashes = {}
+    for file in files:
+        raw = read_local(file, MANIFEST_LIMIT_BYTES)
+        record = json.loads(raw)
+        origin = record if file.name == "fork.json" else record.get("fork", {})
+        if any(origin.get(name) != expected_value for name, expected_value in expected.items()) or any(
+            name in origin and name not in expected for name in RESEARCH_FIELDS
+        ):
+            raise ValueError(f"Research training lineage did not match {arm}: {file}.")
+        hashes[str(file.relative_to(run))] = sha256(raw).hexdigest()
+    report = {("research_shaping" if field == "research_angular_shaping" else field): spec
+              for field, spec in treatments.items()}
+    return {**report, "research_lineage_file_sha256": hashes}
+
+
+def evaluate(study, trial, protocol, panel, seed, arm, *, stochastic=False, shared_std=None,
+             delta_v_m_s=DELTA_V_M_S, scheduled_source_model=None, research_lineage=None):
+    run = study / "experiments" / trial["run_id"]
+    if run.is_symlink() or run.resolve().parent != (study / "experiments").resolve():
+        raise ValueError(f"Run directory is outside the study: {run}.")
+    config = json.loads((run / "configuration.json").read_text())
+    task = config["goal_task_v2"]
+    if (config["algo"] != "ppo" or config["seed"] != seed or config_sha256(config) != trial["config_sha256"]
+            or task["success"] != protocol["pilot_success"]
+            or any(task["scoring"][key] != value for key, value in protocol["scoring_variants"][arm].items())):
+        raise ValueError(f"Study contract mismatch for {run.name}.")
+    if "arm_hyperparameter_overrides" in protocol or protocol["pilot_success"] == protocol["strict_success"]:
+        expected = {"gamma": .99, **protocol["shared_hyperparameter_overrides"],
+                    **protocol.get("arm_hyperparameter_overrides", {}).get(arm, {})}
+        if task["max_episode_steps"] != 500 or any(config["hyperparameters"][key] != value
+                                                   for key, value in expected.items()):
+            raise ValueError(f"Study hyperparameters or episode horizon mismatch for {run.name}.")
+    model_path = (run / trial["checkpoint"] / "model.zip").resolve(strict=True)
+    if (not model_path.is_relative_to(run.resolve())
+            or sha256(model_path.read_bytes()).hexdigest() != trial["model_sha256"]):
+        raise ValueError(f"Study model mismatch for {run.name}.")
+    initialization = {}
+    if scheduled_source_model is not None:
+        initialization["initial_checkpoint"] = verify_schedule_initialization(run, config, scheduled_source_model)
+    if research_lineage is not None:
+        fields, protocol_hash, source_step = research_lineage
+        initial_path = run / initialization["initial_checkpoint"]["path"]
+        initialization.update(verify_research_lineage(run, protocol, protocol_hash, arm,
+                                                     initial_path, model_path.parent, fields, source_step))
+    target_frame = None
+    if spec := initialization.get("research_target_frame"):
+        from stable_reward_target_frame import transform_observation
+
+        target_frame = transform_observation, spec
+    state_feedback_taper = None
+    if spec := initialization.get("research_state_feedback_taper"):
+        from stable_reward_taper_monitor import taper_policy_observation
+
+        if target_frame is None:
+            raise ValueError("The state feedback taper requires a frozen target frame.")
+        state_feedback_taper = taper_policy_observation, spec
+    resolved = resolve_frozen_configuration(config)
+    with closing(PositionYawEnv(configuration=resolved, task=task)) as env:
+        model = _model(config, env, seed)
+        loaded = restore_latest(run, config, model, lambda *_: None, checkpoint_id=model_path.parent.name)
+    if loaded["path"] != trial["checkpoint"] or loaded["step"] != protocol["steps_per_trial"]:
+        raise ValueError(f"Unexpected restored checkpoint for {run.name}.")
+
+    noises = None
+    sampling = {}
+    if stochastic:
+        policy = model.policy
+        if not isinstance(policy.action_dist, DiagGaussianDistribution) or policy.squash_output:
+            raise ValueError("Shared Gaussian sampling requires a standard unsquashed PPO policy.")
+        policy.set_training_mode(False)
+        actor_std = policy.log_std.exp().cpu().numpy().copy()
+        effective_std = actor_std if shared_std is None else np.asarray(shared_std, dtype=actor_std.dtype)
+        if (effective_std.shape != model.action_space.shape or not np.isfinite(actor_std).all()
+                or not np.isfinite(effective_std).all() or np.any(effective_std <= 0)):
+            raise ValueError("Shared actor standard deviations must be finite and positive for each rotor.")
+        sampling = {"sampling": {"actor_std": actor_std.tolist(), "effective_std": effective_std.tolist()}}
+        noises = [paired_gaussian(probe, seed, task["max_episode_steps"], effective_std) for probe in panel]
+
+    evaluated = {}
+    for contract, success in (("matched_pilot", protocol["pilot_success"]), ("source_strict", protocol["strict_success"])):
+        if contract == "source_strict" and protocol["pilot_success"] == success:
+            evaluated[contract] = evaluated["matched_pilot"]
+            continue
+        with closing(PositionYawEnv(configuration=resolved, task={**task, "success": success})) as env:
+            evaluated[contract] = evaluate_conditions(
+                model, env, panel, protocol["initial_distances_m"], delta_v_m_s=delta_v_m_s, noises=noises,
+                target_frame=target_frame, state_feedback_taper=state_feedback_taper,
+                directions=research_lineage is not None,
+            )
+    return {**{key: trial[key] for key in ("run_id", "checkpoint", "config_sha256", "model_sha256")},
+            **initialization, **sampling, "results": evaluated}
+
+
+def evaluate_target_frame_source(protocol, source, panel, transform, spec, delta_v_m_s, *, state_feedback_taper=None):
+    run = Path(protocol["source"])
+    raw_config = (run / "configuration.json").read_bytes()
+    config = json.loads(raw_config)
+    checkpoint_id = Path(protocol["source_checkpoint"]).name
+    model_path = run / protocol["source_checkpoint"] / "model.zip"
+    task = {
+        **config["goal_task_v2"], "max_episode_steps": 500, "success": protocol["strict_success"],
+        "scoring": protocol["scoring_variants"]["baseline"],
+    }
+    cases = {}
+    observation_variants = [("raw_observation", None, None), ("target_frame", (transform, spec), None)]
+    if state_feedback_taper is not None:
+        observation_variants.append(("target_frame_with_taper", (transform, spec), state_feedback_taper))
+    with closing(PositionYawEnv(configuration=resolve_frozen_configuration(config), task=task)) as env:
+        model = _model(config, env, config["seed"])
+        restored = restore_latest(run, config, model, lambda *_: None, checkpoint_id=checkpoint_id)
+        if restored["path"] != protocol["source_checkpoint"] or restored["step"] != source["step"]:
+            raise ValueError("The source policy restore did not use the expected checkpoint.")
+        for name, frame, taper in observation_variants:
+            print(f"Evaluating original checkpoint, {name}", flush=True)
+            cases[name] = {"results": {"source_strict": evaluate_conditions(
+                model, env, panel, protocol["initial_distances_m"], delta_v_m_s=delta_v_m_s,
+                target_frame=frame, state_feedback_taper=taper, directions=True,
+            )}}
+    if raw_config != (run / "configuration.json").read_bytes() or sha256(model_path.read_bytes()).hexdigest() != source["model_sha256"]:
+        raise ValueError("Source configuration or source model changed during evaluation.")
+    report = {
+        "checkpoint": {**source, "original_model_path": str(model_path),
+                       "original_configuration_file_sha256": sha256(raw_config).hexdigest()},
+        "frame": spec,
+        "cases": cases,
+        "target_frame_minus_raw_observation": paired_differences(
+            {"source": cases}, (("target_frame", "raw_observation"),), IMPULSE_TRAINING_METRICS,
+            success_switches=True,
+        )["source"]["target_frame_vs_raw_observation"],
+    }
+    if state_feedback_taper is not None:
+        report["taper"] = state_feedback_taper[1]
+        report["taper_minus_target_frame"] = paired_differences(
+            {"source": cases}, (("target_frame_with_taper", "target_frame"),), IMPULSE_TRAINING_METRICS,
+            success_switches=True,
+        )["source"]["target_frame_with_taper_vs_target_frame"]
+    return report
+
+
+def paired_groups(collection):
+    return {"overall": collection["overall"], **collection["by_distance"], **collection.get("by_direction", {}),
+            **{f"impulse_{axis}": metrics for axis, metrics in collection.get("by_impulse_direction", {}).items()}}
+
+
+def paired_success_switches(current, reference, group):
+    changed = dict(new_successes=0, lost_successes=0)
+    for row, baseline in zip(current, reference, strict=True):
+        labels = ("overall", row["band"], row["direction"], f"impulse_{row.get('impulse_direction')}")
+        if group not in labels:
+            continue
+        changed["new_successes"] += bool(row["task_success"] and not baseline["task_success"])
+        changed["lost_successes"] += bool(baseline["task_success"] and not row["task_success"])
+    return changed
+
+
+def paired_differences(runs, pairs, extra_metrics=(), *, success_switches=False):
+    comparison = {}
+    for seed, arms in runs.items():
+        comparison[seed] = {}
+        for current, reference in pairs:
+            if "sampling" in arms[current] and arms[current]["sampling"]["effective_std"] != arms[reference]["sampling"]["effective_std"]:
+                raise RuntimeError("Stochastic arms did not use the same effective standard deviations.")
+            deltas = {}
+            for contract, modes in arms[current]["results"].items():
+                deltas[contract] = {}
+                for mode, collection in modes.items():
+                    baseline = arms[reference]["results"][contract][mode]
+                    if [row["initial_sample"] for row in collection["episodes"]] != [
+                        row["initial_sample"] for row in baseline["episodes"]
+                    ]:
+                        raise RuntimeError("Arms did not use identical evaluation initial conditions.")
+                    if [row.get("action_noise") for row in collection["episodes"]] != [
+                        row.get("action_noise") for row in baseline["episodes"]
+                    ]:
+                        raise RuntimeError("Stochastic arms did not use the same Gaussian draws.")
+                    values, references = paired_groups(collection), paired_groups(baseline)
+                    deltas[contract][mode] = {
+                        band: {
+                            **{key: value - references[band][key] for key, value in metrics.items()
+                               if key.startswith("mean_") or key == "task_success_rate" or key in extra_metrics},
+                            **(paired_success_switches(collection["episodes"], baseline["episodes"], band)
+                               if success_switches else {}),
+                        }
+                        for band, metrics in values.items()
+                    }
+            comparison[seed][f"{current}_vs_{reference}"] = deltas
+    return comparison
+
+
+def factor_interactions(comparison, bonus_without_factor, bonus_with_factor):
+    """Subtract the within-condition bonus effects on the identical held-out cases."""
+    result = {}
+    for seed, effects in comparison.items():
+        reference = effects[bonus_without_factor]
+        treated = effects[bonus_with_factor]
+        result[seed] = {
+            contract: {mode: {band: {name: value - reference[contract][mode][band][name]
+                                      for name, value in metrics.items() if name not in ("new_successes", "lost_successes")}
+                              for band, metrics in groups.items()}
+                       for mode, groups in modes.items()}
+            for contract, modes in treated.items()
+        }
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--study-dir", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True, help="new JSON output under /mnt/neuroflight-data")
+    study_mode = parser.add_mutually_exclusive_group()
+    study_mode.add_argument("--hover-only-stochastic", action="store_true",
+                            help="compare the 3.5 cm baseline and hover-only with shared baseline Gaussian noise")
+    study_mode.add_argument("--terminal-followup", action="store_true",
+                            help="compare the baseline, small hover-only and small combined bonuses")
+    study_mode.add_argument("--credit-followup", action="store_true",
+                            help="compare terminal bonuses and two GAE settings on the 8001–8005 panel")
+    study_mode.add_argument("--strict-exploration-followup", action="store_true",
+                            help="compare strictly trained small bonus arms on the 9301–9305 panel")
+    study_mode.add_argument("--noise-schedule-followup", action="store_true",
+                            help="compare strict PPO noise schedule arms on the 9701–9705 panel")
+    study_mode.add_argument("--noise-schedule-dose-followup", action="store_true",
+                            help="compare zero, small and default bonuses on the 9901–9905 panel")
+    study_mode.add_argument("--angular-signal-followup", action="store_true",
+                            help="compare angular-rate signal and default bonuses on the 10201–10205 panel")
+    study_mode.add_argument("--late-angular-signal-followup", action="store_true",
+                            help="compare late angular-rate signal and default bonuses on the 10401–10405 panel")
+    study_mode.add_argument("--impulse-training-followup", action="store_true",
+                            help="compare randomized recovery training and default bonuses on the 10701–10705 panel")
+    study_mode.add_argument("--target-frame-followup", action="store_true",
+                            help="compare target-yaw observation coordinates and default bonuses on the 11001–11005 panel")
+    study_mode.add_argument("--split-credit-followup", action="store_true",
+                            help="compare terminal-bonus credit assignment on the 11201–11205 panel")
+    study_mode.add_argument("--lateral-impulse-followup", action="store_true",
+                            help="compare lateral recovery training and terminal bonuses on the 11401–11405 panel")
+    study_mode.add_argument("--taper-credit-followup", action="store_true",
+                            help="compare terminal credit discount with the same state taper on the 11901–11910 panel")
+    parser.add_argument("--smoke", action="store_true",
+                        help="for orthogonal-disturbance studies, run only the 12 probes for the first frozen seed")
+    args = parser.parse_args()
+    lateral_impulse = args.lateral_impulse_followup
+    taper_credit = args.taper_credit_followup
+    orthogonal_disturbance = args.target_frame_followup or args.split_credit_followup or lateral_impulse or taper_credit
+    if args.smoke and not orthogonal_disturbance:
+        parser.error("--smoke requires an orthogonal-disturbance study")
+    if Path("/mnt/neuroflight-data") not in args.output.resolve().parents or args.output.exists():
+        parser.error("the output must be a new file under /mnt/neuroflight-data")
+    study = args.study_dir.resolve(strict=True)
+    artifacts = {name: (study / name).read_bytes() for name in ("protocol.json", "trials.json")}
+    protocol, trials = (json.loads(artifacts[name]) for name in ("protocol.json", "trials.json"))
+    stochastic = args.hover_only_stochastic
+    angular_signal = args.angular_signal_followup or args.late_angular_signal_followup
+    impulse_training = args.impulse_training_followup
+    target_frame = args.target_frame_followup
+    split_credit = args.split_credit_followup
+    noise_schedule = (args.noise_schedule_followup or args.noise_schedule_dose_followup
+                      or angular_signal or impulse_training or orthogonal_disturbance)
+    research_field = None
+    source_feedback_taper = None
+    seeds, targets = SEEDS, TARGETS
+    delta_v_m_s = DELTA_V_M_S
+    study_arms = set(protocol["scoring_variants"])
+    allowed_arms = (set(FIRST_ROUND_ARMS), set(HOVER_ARMS)) if stochastic else (set(ARMS),)
+    arms = HOVER_ARMS if stochastic else ARMS
+    position_limits = (.035,) if stochastic else (.02,)
+    pairs = (("hover_only", "baseline"),) if stochastic else (
+        ("position_only", "baseline"), ("position_and_bonuses", "baseline"),
+        ("position_and_bonuses", "position_only"),
+    )
+    if args.terminal_followup or args.strict_exploration_followup:
+        arms = ("baseline", "hover_only", "early_and_hover")
+        allowed_arms = (set(arms),)
+        position_limits = (.015, protocol["strict_success"]["position_m"])
+        pairs = (("hover_only", "baseline"), ("early_and_hover", "baseline"), ("early_and_hover", "hover_only"))
+        seeds, targets = TERMINAL_SEEDS, TERMINAL_TARGETS
+        delta_v_m_s = .03
+    if args.strict_exploration_followup:
+        seeds, targets = EXPLORATION_SEEDS, EXPLORATION_TARGETS
+        if (protocol["strict_success"] != CREDIT_STRICT_SUCCESS or protocol["pilot_success"] != CREDIT_STRICT_SUCCESS
+                or protocol.get("shared_hyperparameter_overrides") != STRICT_HYPERPARAMETERS):
+            parser.error("the exploration study must match the original strict thresholds and prespecified hyperparameters")
+    if noise_schedule:
+        if taper_credit:
+            from stable_reward_split_credit import SPLIT_BONUS_CREDIT, UNDISCOUNTED_SPLIT_BONUS_CREDIT
+            from stable_reward_taper_monitor import STATE_FEEDBACK_TAPER, taper_policy_observation
+            from stable_reward_target_frame import TARGET_FRAME, transform_observation
+
+            weights, pairs = TAPER_CREDIT_WEIGHTS, TAPER_CREDIT_PAIRS
+            seeds, targets = TAPER_CREDIT_SEEDS, TAPER_CREDIT_TARGETS
+            if tuple(protocol["eval_seeds"]) != (11801, 11802, 11803, 11804, 11805):
+                parser.error("the taper-credit study requires the prespecified primary panel of 11801–11805")
+            expected = {
+                "research_target_frame": dict.fromkeys(weights, TARGET_FRAME),
+                "research_state_feedback_taper": dict.fromkeys(weights, STATE_FEEDBACK_TAPER),
+                "research_split_bonus_credit": {
+                    "baseline": SPLIT_BONUS_CREDIT,
+                    "default_bonuses": SPLIT_BONUS_CREDIT,
+                    "undiscounted_only": UNDISCOUNTED_SPLIT_BONUS_CREDIT,
+                    "undiscounted_and_bonuses": UNDISCOUNTED_SPLIT_BONUS_CREDIT,
+                },
+            }
+            if (any(protocol.get(key) != spec for key, spec in expected.items())
+                    or any(key in protocol for key in RESEARCH_FIELDS if key not in expected)
+                    or protocol.get("arm_hyperparameter_overrides")):
+                parser.error("the taper-credit study must match the prespecified treatment arms and settings")
+            research_field = tuple(expected)
+            source_feedback_taper = taper_policy_observation, STATE_FEEDBACK_TAPER
+        elif lateral_impulse:
+            from stable_reward_lateral_monitor import LATERAL_IMPULSE_TRAINING
+            from stable_reward_split_credit import SPLIT_BONUS_CREDIT
+            from stable_reward_target_frame import TARGET_FRAME, transform_observation
+
+            weights, pairs = LATERAL_IMPULSE_WEIGHTS, LATERAL_IMPULSE_PAIRS
+            seeds, targets = LATERAL_IMPULSE_SEEDS, LATERAL_IMPULSE_TARGETS
+            if tuple(protocol["eval_seeds"]) != (11301, 11302, 11303, 11304, 11305):
+                parser.error("the lateral-impulse study requires the prespecified primary panel of 11301–11305")
+            expected = {
+                "research_target_frame": dict.fromkeys(weights, TARGET_FRAME),
+                "research_split_bonus_credit": dict.fromkeys(weights, SPLIT_BONUS_CREDIT),
+                "research_lateral_impulse_training": dict.fromkeys(
+                    ("lateral_only", "lateral_and_bonuses"), LATERAL_IMPULSE_TRAINING,
+                ),
+            }
+            if (any(protocol.get(key) != spec for key, spec in expected.items())
+                    or any(key in protocol for key in RESEARCH_FIELDS if key not in expected)
+                    or protocol.get("arm_hyperparameter_overrides")):
+                parser.error("the lateral-impulse study must match the prespecified treatment arms and settings")
+            research_field = tuple(expected)
+        elif split_credit:
+            from stable_reward_split_credit import SPLIT_BONUS_CREDIT
+            from stable_reward_target_frame import TARGET_FRAME, transform_observation
+
+            research_field = ("research_target_frame", "research_split_bonus_credit")
+            weights, pairs = SPLIT_CREDIT_WEIGHTS, SPLIT_CREDIT_PAIRS
+            seeds, targets = SPLIT_CREDIT_SEEDS, SPLIT_CREDIT_TARGETS
+            if tuple(protocol["eval_seeds"]) != (11101, 11102, 11103, 11104, 11105):
+                parser.error("the split-credit study requires the prespecified primary panel of 11101–11105")
+            expected = {
+                "research_target_frame": dict.fromkeys(weights, TARGET_FRAME),
+                "research_split_bonus_credit": dict.fromkeys(
+                    ("split_credit_only", "split_credit_and_bonuses"), SPLIT_BONUS_CREDIT,
+                ),
+            }
+            if (any(protocol.get(key) != spec for key, spec in expected.items())
+                    or any(key in protocol for key in RESEARCH_FIELDS if key not in expected)
+                    or protocol.get("arm_hyperparameter_overrides")):
+                parser.error("the split-credit study must match the prespecified treatment arms and settings")
+        elif target_frame:
+            from stable_reward_target_frame import TARGET_FRAME, transform_observation
+
+            research_field = "research_target_frame"
+            weights, pairs = TARGET_FRAME_WEIGHTS, TARGET_FRAME_PAIRS
+            seeds, targets = TARGET_FRAME_SEEDS, TARGET_FRAME_TARGETS
+            if tuple(protocol["eval_seeds"]) != (10901, 10902, 10903, 10904, 10905):
+                parser.error("the target-frame study requires the prespecified primary panel of 10901–10905")
+            if (protocol.get(research_field) != dict.fromkeys(("target_frame_only", "target_frame_and_bonuses"), TARGET_FRAME)
+                    or any(key in protocol for key in RESEARCH_FIELDS if key != research_field)
+                    or protocol.get("arm_hyperparameter_overrides")):
+                parser.error("the target-frame study must match the prespecified treatment arms and settings")
+        elif impulse_training:
+            from stable_reward_impulse_monitor import IMPULSE_TRAINING
+
+            research_field = "research_impulse_training"
+            weights, pairs = IMPULSE_TRAINING_WEIGHTS, IMPULSE_TRAINING_PAIRS
+            seeds, targets = IMPULSE_TRAINING_SEEDS, IMPULSE_TRAINING_TARGETS
+            if tuple(protocol["eval_seeds"]) != (10601, 10602, 10603, 10604, 10605):
+                parser.error("the impulse training study requires the prespecified primary panel of 10601–10605")
+            if (protocol.get(research_field) != dict.fromkeys(("impulse_only", "impulse_and_bonuses"), IMPULSE_TRAINING)
+                    or "research_angular_shaping" in protocol or protocol.get("arm_hyperparameter_overrides")):
+                parser.error("the impulse training study must match the prespecified arms, disturbance and settings")
+        elif angular_signal:
+            research_field = "research_angular_shaping"
+            weights, pairs = ANGULAR_SIGNAL_WEIGHTS, ANGULAR_SIGNAL_PAIRS
+            if args.late_angular_signal_followup:
+                seeds, targets = LATE_ANGULAR_SIGNAL_SEEDS, LATE_ANGULAR_SIGNAL_TARGETS
+                primary_seeds = tuple(range(10301, 10306))
+                shaping = LATE_ANGULAR_SHAPING
+            else:
+                seeds, targets = ANGULAR_SIGNAL_SEEDS, ANGULAR_SIGNAL_TARGETS
+                primary_seeds = tuple(range(10101, 10106))
+                shaping = ANGULAR_SHAPING
+            if tuple(protocol["eval_seeds"]) != primary_seeds:
+                parser.error(f"the angular signal study requires the prespecified primary panel of "
+                             f"{primary_seeds[0]}–{primary_seeds[-1]}")
+            if protocol.get(research_field) != dict.fromkeys(("angular_only", "angular_and_bonuses"), shaping):
+                parser.error("the angular signal study must match the prespecified shaping arms and parameters")
+        elif args.noise_schedule_dose_followup:
+            weights = SCHEDULE_DOSE_WEIGHTS
+            pairs = (("early_and_hover", "baseline"), ("default_bonuses", "baseline"),
+                     ("default_bonuses", "early_and_hover"))
+            seeds, targets = SCHEDULE_DOSE_SEEDS, SCHEDULE_DOSE_TARGETS
+            if tuple(protocol["eval_seeds"]) != (9801, 9802, 9803, 9804, 9805):
+                parser.error("the bonus study requires the prespecified primary panel of 9801–9805")
+        else:
+            weights, pairs = SCHEDULE_WEIGHTS, (("early_and_hover", "baseline"),)
+            seeds, targets = SCHEDULE_SEEDS, SCHEDULE_TARGETS
+        arms = tuple(weights)
+        allowed_arms = (set(arms),)
+        position_limits = (.01,)
+        delta_v_m_s = .03
+        if (protocol["strict_success"] != CREDIT_STRICT_SUCCESS or protocol["pilot_success"] != CREDIT_STRICT_SUCCESS
+                or protocol["initial_distances_m"] != dict(zip(BANDS, (.06, .12, .18), strict=True))
+                or protocol.get("shared_hyperparameter_overrides") != STRICT_HYPERPARAMETERS
+                or protocol["scoring_variants"] != weights
+                or protocol.get("exploration_schedule") != NOISE_SCHEDULE):
+            parser.error("the noise schedule study must match the prespecified gates, weights, and settings")
+    if args.credit_followup:
+        arms = tuple(CREDIT_LAMBDAS)
+        allowed_arms = (set(arms),)
+        position_limits = (.01,)
+        pairs = CREDIT_PAIRS
+        seeds, targets = CREDIT_SEEDS, CREDIT_TARGETS
+        delta_v_m_s = .03
+        if (protocol["strict_success"] != CREDIT_STRICT_SUCCESS or protocol["pilot_success"] != CREDIT_PILOT_SUCCESS
+                or protocol["initial_distances_m"] != dict(zip(BANDS, (.06, .12, .18), strict=True))
+                or protocol.get("shared_hyperparameter_overrides") != {"learning_rate": 3e-5, "n_steps": 1024}
+                or protocol.get("arm_hyperparameter_overrides") != {arm: {"gae_lambda": coefficient}
+                                                                  for arm, coefficient in CREDIT_LAMBDAS.items()}):
+            parser.error("the GAE study must match the prespecified thresholds, distances and hyperparameters")
+    if (study_arms not in allowed_arms or protocol["pilot_success"]["position_m"] not in position_limits
+            or set(seeds) & set(protocol["eval_seeds"])
+            or any(set(trials.get(str(seed), {})) != study_arms for seed in protocol["train_seeds"])):
+        parser.error("the completed study does not match the selected design and separate evaluation seeds")
+    if stochastic:
+        for arm, cap in (("baseline", 0.), ("hover_only", 10.)):
+            expected = {"position_weight": 1., "early_arrival_max": 0., "sustained_hover_max": cap}
+            if protocol["scoring_variants"][arm] != expected:
+                parser.error("the stochastic comparison requires the original baseline and hover-only weights")
+    if args.terminal_followup or args.strict_exploration_followup:
+        for arm, early, hover in (("baseline", 0., 0.), ("hover_only", 0., 1.), ("early_and_hover", .5, 1.)):
+            if protocol["scoring_variants"][arm] != {"position_weight": 1., "early_arrival_max": early,
+                                                       "sustained_hover_max": hover}:
+                parser.error("the terminal comparison requires the prespecified small bonus weights")
+    if args.credit_followup:
+        for arm in arms:
+            bonuses = arm.startswith("early_and_hover")
+            expected = {"position_weight": 1., "early_arrival_max": .5 if bonuses else 0.,
+                        "sustained_hover_max": 1. if bonuses else 0.}
+            if protocol["scoring_variants"][arm] != expected:
+                parser.error("the GAE study requires matched zero and small terminal bonus weights")
+    if args.smoke:
+        seeds, targets = seeds[:1], targets[:1]
+    panel_builder = target_frame_probes if orthogonal_disturbance else probes
+    panel = list(panel_builder(protocol["initial_distances_m"], seeds, targets))
+    source, source_model = scheduled_source(study, protocol) if noise_schedule else (None, None)
+    research_lineage = None
+    if research_field is not None:
+        research_lineage = research_field, sha256(artifacts["protocol.json"]).hexdigest(), source["step"]
+    runs = {}
+    with _training_threads(1), torch.inference_mode():
+        for seed in protocol["train_seeds"]:
+            runs[str(seed)] = {}
+            shared_std = None
+            for arm in arms:
+                print(f"Evaluating training seed {seed}, {arm}", flush=True)
+                result = evaluate(study, trials[str(seed)][arm], protocol, panel, seed, arm,
+                                  stochastic=stochastic, shared_std=shared_std, delta_v_m_s=delta_v_m_s,
+                                  scheduled_source_model=source_model, research_lineage=research_lineage)
+                runs[str(seed)][arm] = result
+                if stochastic and arm == "baseline":
+                    shared_std = result["sampling"]["actor_std"]
+        if orthogonal_disturbance:
+            source_comparison = evaluate_target_frame_source(
+                protocol, source, panel, transform_observation, TARGET_FRAME, delta_v_m_s,
+                state_feedback_taper=source_feedback_taper,
+            )
+    report = {
+        "simulation": "PyBullet DIRECT",
+        "policy": "shared_baseline_diagonal_gaussian" if stochastic else "deterministic",
+        "study_dir": str(study),
+        "study_file_sha256": {name: sha256(data).hexdigest() for name, data in artifacts.items()},
+        "cases": panel,
+        "impulse": {"time_s": IMPULSE_TIME_S, "delta_velocity_m_s": delta_v_m_s,
+                    "direction": "horizontal axis from the target to the initial position"},
+        "success": {key: protocol[key] for key in ("pilot_success", "strict_success")},
+        "runs": runs,
+        "paired_mean_differences_by_training_seed": paired_differences(
+            runs, pairs, IMPULSE_TRAINING_METRICS if impulse_training or orthogonal_disturbance else (),
+            success_switches=orthogonal_disturbance,
+        ),
+    }
+    if stochastic:
+        report["action_noise"] = {
+            "sampling": "clip(raw_actor_mean + shared_baseline_std * standard_gaussian, action_low, action_high)",
+            "prng": f"NumPy {np.__version__} PCG64 SeedSequence, float32 standard_normal",
+            "key_fields": ["salt", "training_seed", "evaluation_seed", "distance_band_index", "direction_index"],
+            "salt": NOISE_SALT, "distance_band_order": BANDS, "direction_order": tuple(DIRECTIONS),
+            "shared_across": ["arms", "calm_and_impulse", "success_contracts"],
+        }
+    if args.credit_followup:
+        report["credit_factorial"] = {
+            "gae_lambdas": CREDIT_LAMBDAS,
+            "shared_hyperparameters": {"gamma": .99, **protocol["shared_hyperparameter_overrides"]},
+            "interaction": "(bonuses - baseline) at lambda 1.0 minus (bonuses - baseline) at lambda 0.95",
+            "interaction_by_training_seed": factor_interactions(report["paired_mean_differences_by_training_seed"],
+                                                                 "early_and_hover_vs_baseline",
+                                                                 "early_and_hover_lambda_1_vs_baseline_lambda_1"),
+        }
+    if noise_schedule:
+        report["verified_source_checkpoint"] = source
+        report["training_exploration_schedule"] = NOISE_SCHEDULE
+    if args.noise_schedule_dose_followup or angular_signal:
+        report["scoring_variants"] = weights
+    if angular_signal:
+        report["angular_signal_factorial"] = {
+            "research_angular_shaping": protocol["research_angular_shaping"],
+            "interaction": "(bonuses - baseline) with angular shaping minus (bonuses - baseline) without shaping",
+            "interaction_by_training_seed": factor_interactions(report["paired_mean_differences_by_training_seed"],
+                                                                 "default_bonuses_vs_baseline",
+                                                                 "angular_and_bonuses_vs_angular_only"),
+        }
+    if impulse_training:
+        report["impulse_training_factorial"] = {
+            "source_checkpoint": source,
+            "research_impulse_training": protocol["research_impulse_training"],
+            "shared_hyperparameters": {"gamma": .99, **protocol["shared_hyperparameter_overrides"]},
+            "interaction": "(bonuses - baseline) with recovery training minus (bonuses - baseline) without it",
+            "interaction_by_training_seed": factor_interactions(report["paired_mean_differences_by_training_seed"],
+                                                                 "default_bonuses_vs_baseline",
+                                                                 "impulse_and_bonuses_vs_impulse_only"),
+        }
+    if orthogonal_disturbance:
+        report["smoke"] = args.smoke
+        report["scoring_variants"] = weights
+        report["impulse"].update(
+            direction="horizontal axis perpendicular to the initial offset, counterbalanced across evaluation seed and distance",
+            world_axes=DIRECTIONS,
+        )
+        factorial = {
+            "research_target_frame": protocol["research_target_frame"],
+            "shared_hyperparameters": {"gamma": .99, **protocol["shared_hyperparameter_overrides"]},
+            "comparison": "all cases; missing confirmation substitutes 10 s, and missing post-impulse recovery substitutes 5 s",
+        }
+    if target_frame:
+        report["target_frame_factorial"] = {
+            **factorial,
+            "interaction": "(bonuses - baseline) with target-frame observations minus (bonuses - baseline) without them",
+            "interaction_by_training_seed": factor_interactions(report["paired_mean_differences_by_training_seed"],
+                                                                 "default_bonuses_vs_baseline",
+                                                                 "target_frame_and_bonuses_vs_target_frame_only"),
+            "unchanged_source_inference_comparison": source_comparison,
+        }
+    if split_credit:
+        report["split_credit_factorial"] = {
+            **factorial,
+            "research_split_bonus_credit": protocol["research_split_bonus_credit"],
+            "interaction": "(bonuses - baseline) with split bonus credit minus (bonuses - baseline) with raw bonus credit",
+            "interaction_by_training_seed": factor_interactions(
+                report["paired_mean_differences_by_training_seed"],
+                "default_bonuses_vs_baseline", "split_credit_and_bonuses_vs_split_credit_only",
+            ),
+            "unchanged_source_inference_comparison": source_comparison,
+        }
+    if lateral_impulse:
+        report["lateral_impulse_factorial"] = {
+            **factorial,
+            "research_split_bonus_credit": protocol["research_split_bonus_credit"],
+            "research_lateral_impulse_training": protocol["research_lateral_impulse_training"],
+            "interaction": "(bonuses - baseline) with lateral recovery training minus (bonuses - baseline) without it",
+            "interaction_by_training_seed": factor_interactions(
+                report["paired_mean_differences_by_training_seed"],
+                "default_bonuses_vs_baseline", "lateral_and_bonuses_vs_lateral_only",
+            ),
+            "unchanged_source_inference_comparison": source_comparison,
+        }
+    if taper_credit:
+        report["taper_credit_factorial"] = {
+            **factorial,
+            "research_state_feedback_taper": protocol["research_state_feedback_taper"],
+            "research_split_bonus_credit": protocol["research_split_bonus_credit"],
+            "interaction": "(bonuses - baseline) with undiscounted terminal credit minus (bonuses - baseline) with gamma=.99",
+            "interaction_by_training_seed": factor_interactions(
+                report["paired_mean_differences_by_training_seed"],
+                "default_bonuses_vs_baseline", "undiscounted_and_bonuses_vs_undiscounted_only",
+            ),
+            "unchanged_source_inference_comparison": source_comparison,
+        }
+    with args.output.open("x", encoding="utf-8") as output:
+        json.dump(report, output, indent=2, ensure_ascii=False, allow_nan=False)
+        output.write("\n")
+
+
+if __name__ == "__main__":
+    main()

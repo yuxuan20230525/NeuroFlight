@@ -1,0 +1,35 @@
+name: Publish signed Ubuntu package
+on:
+  push:
+    branches: ['distribute/v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify signed distribution against main and publish its source tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#distribute/}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh auth setup-git
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch -q --no-tags --depth=2 origin "$GITHUB_SHA" refs/heads/main:refs/remotes/origin/main
+          source=$(git rev-parse "$GITHUB_SHA^")
+          test "$source" = "$(git rev-parse origin/main)"
+          git show "$source:src/neuroflight/desktop/release.pub" >release.pub
+          git checkout "$GITHUB_SHA" -- payload
+          cd payload
+          openssl pkeyutl -verify -pubin -inkey ../release.pub -rawin -in update.json -sigfile update.sig
+          test "$(jq -r .version update.json)" = "${tag#v}"
+          file="neuroflight_${tag#v}_amd64.deb"
+          test "$(jq -r .file update.json)" = "$file"
+          cat part-* >"$file"
+          test "$(sha256sum "$file" |cut -d' ' -f1)" = "$(jq -r .sha256 update.json)"
+          gh release create "$tag" "$file" update.json update.sig --repo "$GITHUB_REPOSITORY" \
+            --target "$source" --title "NeuroFlight $tag" --notes "Ubuntu 24.04 x86_64 · 三维仿真、PPO 训练、实验管理与 Python SDK。安装 .deb 后，从应用菜单启动 NeuroFlight。"

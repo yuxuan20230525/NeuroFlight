@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Run paired, single-slot PPO score comparisons against one immutable checkpoint."""
+
+import argparse
+from contextlib import closing
+from hashlib import sha256
+import json
+from math import dist, isclose
+from pathlib import Path
+from shutil import copytree
+from statistics import fmean
+from time import monotonic, sleep
+
+import torch
+
+from neuroflight.envs.goal_v2 import PositionYawEnv
+from neuroflight.training.checkpoints import config_sha256, restore_latest, verify_fork_checkpoint
+from neuroflight.training.goal_v2_evaluation import _rollout
+from neuroflight.training.managed import _model, _training_threads
+from neuroflight.training.managed_config import freeze_fork_config, resolve_frozen_configuration
+from neuroflight.training.manager import control_experiment, experiment_registry, fork_experiment
+from neuroflight.training.slots import TrainingBusy, training_slot
+
+
+PILOT_SUCCESS = {"position_m": .035, "linear_speed_m_s": .05, "tilt_deg": 3.0, "yaw_error_deg": 3.0,
+                 "angular_speed_rad_s": .05, "hold_s": 1.0}
+DISTANCES = {"near": .06, "middle": .12, "far": .18}
+ARMS = {
+    "baseline": (1.0, 0.0, 0.0),
+    "position_only": (3.0, 0.0, 0.0),
+    "early_only": (1.0, 5.0, 0.0),
+    "hover_only": (1.0, 0.0, 10.0),
+    "early_and_hover": (1.0, 5.0, 10.0),
+}
+ACCURACY_ARMS = {
+    "baseline": (1.0, 0.0, 0.0),
+    "position_only": (10.0, 0.0, 0.0),
+    "position_and_bonuses": (10.0, 5.0, 10.0),
+}
+PRECISION_ARMS = {
+    "baseline": (1.0, 0.0, 0.0),
+    "position_only": (3.0, 0.0, 0.0),
+    "position_and_bonuses": (3.0, 0.5, 1.0),
+}
+TERMINAL_ARMS = {
+    "baseline": (1.0, 0.0, 0.0),
+    "hover_only": (1.0, 0.0, 1.0),
+    "early_and_hover": (1.0, 0.5, 1.0),
+}
+CREDIT_ARMS = {
+    arm: TERMINAL_ARMS[arm.removesuffix("_lambda_1")]
+    for arm in ("baseline", "early_and_hover", "baseline_lambda_1", "early_and_hover_lambda_1")
+}
+SCORE_KEYS = ("position_weight", "early_arrival_max", "sustained_hover_max")
+
+
+def record(path, value):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def source_checkpoint(source_dir, checkpoint):
+    source = source_dir.resolve(strict=True)
+    config = json.loads((source / "configuration.json").read_text())
+    if config["algo"] != "ppo" or "goal_task_v2" not in config:
+        raise ValueError("The source must be a local position–yaw PPO experiment.")
+    return source, config, verify_fork_checkpoint(source, config, checkpoint)
+
+
+def copy_source(registry, source, config, checked):
+    target = registry.run_path(source.name)
+    relative = Path(checked["path"])
+    copytree(source / relative, target / relative)
+    record(target / "configuration.json", config)
+    registry.create(source.name, config)
+    registry.event(source.name, 1, {"type": "checkpoint", **checked})
+    registry.finish(source.name, 1, "completed", checked["step"])
+
+
+def registered_fork(registry, source_id, label, expected_config):
+    with registry.connect() as connection:
+        matches = connection.execute("""
+            SELECT r.id,r.status,r.config FROM runs r
+            JOIN forks f ON f.run_id=r.id
+            JOIN run_metadata m ON m.run_id=r.id
+            WHERE f.source_run_id=? AND m.display_name=? AND m.deleted_at IS NULL
+        """, (source_id, label)).fetchall()
+    if not matches:
+        return None
+    if len(matches) != 1 or json.loads(matches[0]["config"]) != expected_config:
+        raise ValueError(f"Saved trial is ambiguous or has a different configuration: {label}.")
+    return matches[0]
+
+
+def launch_trial(registry, source_id, args, seed, label, changes):
+    deadline = monotonic() + 3
+    while True:
+        try:
+            return fork_experiment(registry, source_id, checkpoint_id=args.checkpoint, steps=args.steps, seed=seed,
+                                   weight_initialization="weights", metadata={"display_name": label},
+                                   changes=changes)["id"]
+        except TrainingBusy:
+            if monotonic() >= deadline:
+                raise
+            sleep(.12)
+
+
+def wait_completed(registry, run_id):
+    deadline = monotonic() + 3600
+    while monotonic() < deadline:
+        registry.reconcile()
+        with registry.connect() as connection:
+            row = connection.execute("SELECT status,step,error FROM runs WHERE id=?", (run_id,)).fetchone()
+        if row["status"] == "completed":
+            return row["step"]
+        if row["status"] not in ("starting", "running"):
+            raise RuntimeError(f"{run_id}: {row['status']} {row['error'] or ''}")
+        sleep(.6)
+    raise TimeoutError(run_id)
+
+
+def probes(seeds):
+    for index, seed in enumerate(seeds):
+        target = (.065 * (-1 if index % 2 else 1), -.045 + .015 * index, .97 + .02 * (index % 3))
+        yaw = .24 + .12 * (-1 if index % 2 else 1)
+        for band, offset in DISTANCES.items():
+            for direction, displacement in (("east", (offset, 0, 0)), ("south", (0, -offset, 0))):
+                initial = [value + delta for value, delta in zip(target, displacement, strict=True)]
+                yield band, direction, seed, {
+                    "initial_position_m": initial, "target_position_m": list(target), "target_yaw_rad": yaw,
+                    "initial_linear_velocity_world_m_s": [0, 0, 0], "perturb_initial_state": True,
+                }
+
+
+def summarize(episodes, duration):
+    confirms = [row["stable_confirmation_s"] for row in episodes if row["stable_confirmation_s"] is not None]
+    return {
+        "episodes": len(episodes),
+        "stable_arrivals": len(confirms),
+        "mean_confirmation_s_observed": fmean(confirms) if confirms else None,
+        "mean_confirmation_s_censored_at_horizon": fmean(
+            row["stable_confirmation_s"] if row["stable_confirmation_s"] is not None else duration for row in episodes
+        ),
+        **{f"mean_{key}": fmean(row[key] for row in episodes)
+           for key in ("tail_stable_s", "position_rmse_m", "overshoot_m", "early_arrival_bonus", "sustained_hover_bonus")},
+        "task_success_rate": fmean(row["task_success"] for row in episodes),
+    }
+
+
+def evaluate(run_dir, config, checkpoint, heldout, strict, *, wrap_evaluator=None):
+    resolved = resolve_frozen_configuration(config)
+    task = config["goal_task_v2"]
+    strict_task = {**task, "success": strict}
+    rounds = {}
+    with _training_threads(1), torch.inference_mode(), closing(PositionYawEnv(configuration=resolved, task=task)) as env:
+        model = _model(config, env, heldout[0])
+        loaded = restore_latest(run_dir, config, model, lambda *_: None, checkpoint_id=checkpoint)
+        for contract, evaluation_task in (("matched_pilot", task), ("source_strict", strict_task)):
+            if contract == "source_strict" and strict_task == task:
+                rounds[contract] = rounds["matched_pilot"]
+                continue
+            with closing(PositionYawEnv(configuration=resolved, task=evaluation_task)) as evaluator:
+                episode_env = evaluator if wrap_evaluator is None else wrap_evaluator(evaluator)
+                episodes = []
+                for band, direction, seed, settings in probes(heldout):
+                    observation, _ = episode_env.reset(seed=seed, options=settings)
+                    row = _rollout(model, episode_env, seed, observation)
+                    assert isclose(row["return"], row["base_return"] + row["early_arrival_bonus"] + row["sustained_hover_bonus"],
+                                   rel_tol=1e-10, abs_tol=1e-10)
+                    episodes.append({"band": band, "direction": direction, **row,
+                                     "initial_distance_m": dist(settings["initial_position_m"], settings["target_position_m"])})
+                duration = task["max_episode_steps"] * evaluator.control_dt_s
+                rounds[contract] = {
+                    "success": evaluation_task["success"],
+                    "overall": summarize(episodes, duration),
+                    "by_distance": {band: summarize([row for row in episodes if row["band"] == band], duration)
+                                    for band in DISTANCES},
+                    "episodes": episodes,
+                }
+    return {
+        "config_sha256": config_sha256(config),
+        "checkpoint": loaded["path"],
+        "model_sha256": sha256((run_dir / loaded["path"] / "model.zip").read_bytes()).hexdigest(),
+        "evaluations": rounds,
+    }
+
+
+def compare(runs, arms, *, reference_arm="baseline"):
+    results = {}
+    metrics = ("mean_confirmation_s_censored_at_horizon", "mean_tail_stable_s", "task_success_rate",
+               "mean_position_rmse_m", "mean_overshoot_m")
+    for contract in ("matched_pilot", "source_strict"):
+        results[contract] = {}
+        for band in ("overall", *DISTANCES):
+            deltas = {arm: {key: [] for key in metrics} for arm in arms if arm != reference_arm}
+            for trials in runs.values():
+                def scores(arm):
+                    suite = trials[arm]["evaluations"][contract]
+                    return suite["overall"] if band == "overall" else suite["by_distance"][band]
+
+                base = scores(reference_arm)
+                for arm, values in deltas.items():
+                    current = scores(arm)
+                    for key, differences in values.items():
+                        differences.append(current[key] - base[key])
+            results[contract][band] = {
+                arm: {key: {"paired_differences": differences, "mean_difference": fmean(differences)}
+                      for key, differences in values.items()} for arm, values in deltas.items()
+            }
+    return results
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, required=True, help="experiment directory under /mnt/neuroflight-data")
+    parser.add_argument("--resume", action="store_true", help="continue the same study and reuse verified trials")
+    parser.add_argument("--source-dir", type=Path, required=True, help="experiment directory containing the source checkpoint")
+    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--steps", type=int, help="steps per arm and training seed")
+    study = parser.add_mutually_exclusive_group()
+    study.add_argument("--accuracy-followup", action="store_true", help="use the matched three-arm 2 cm follow-up")
+    study.add_argument("--hover-replication", action="store_true", help="replicate the first-round baseline and hover-only arms")
+    study.add_argument("--precision-followup", action="store_true",
+                       help="test smaller bonuses and a shared lower learning rate from a near-precision policy")
+    study.add_argument("--terminal-followup", action="store_true",
+                       help="compare small hover and combined bonuses at fixed position weight")
+    study.add_argument("--credit-followup", action="store_true",
+                       help="cross small terminal bonuses with two GAE lambda values at a fixed 1024-step rollout")
+    study.add_argument("--strict-exploration-followup", action="store_true",
+                       help="compare small terminal bonuses under the original strict training gates")
+    parser.add_argument("--strict-position-training", action="store_true",
+                        help="keep the source position threshold in the terminal follow-up")
+    parser.add_argument("--plan-only", action="store_true", help="verify the source and print the frozen protocol without training")
+    parser.add_argument("--train-seeds", nargs="+", type=int, default=[42, 173])
+    parser.add_argument("--eval-seeds", nargs="+", type=int, default=[1001, 1002, 1003, 1004, 1005])
+    args = parser.parse_args()
+    if args.strict_position_training and not args.terminal_followup:
+        parser.error("--strict-position-training requires --terminal-followup")
+    root = args.data_dir.resolve()
+    if Path("/mnt/neuroflight-data") not in root.parents:
+        parser.error("--data-dir must be under /mnt/neuroflight-data")
+    if args.resume:
+        if not (root / "protocol.json").is_file() or not (root / "experiments.sqlite3").is_file():
+            parser.error("--resume requires a saved study in --data-dir")
+    elif root.exists() and any(root.iterdir()):
+        parser.error("--data-dir must be fresh, or specify --resume")
+    if args.steps is None:
+        args.steps = 131072 if args.accuracy_followup or args.precision_followup else 65536
+    step_multiple = 1024 if args.credit_followup or args.strict_exploration_followup else 256
+    if args.steps < step_multiple or args.steps % step_multiple or len(set(args.train_seeds)) != len(args.train_seeds):
+        parser.error(f"training needs distinct seeds and steps in positive multiples of {step_multiple}")
+    if len(args.eval_seeds) > 15 or len(set(args.eval_seeds)) != len(args.eval_seeds):
+        parser.error("use one to fifteen distinct evaluation seeds")
+    source, source_config, reference = source_checkpoint(args.source_dir, args.checkpoint)
+    if (args.credit_followup or args.strict_exploration_followup) and source_config["hyperparameters"]["gamma"] != .99:
+        parser.error("this study requires the source discount factor to be 0.99")
+    if args.accuracy_followup:
+        arms = ACCURACY_ARMS
+    elif args.precision_followup:
+        arms = PRECISION_ARMS
+    elif args.terminal_followup or args.strict_exploration_followup:
+        arms = TERMINAL_ARMS
+    elif args.credit_followup:
+        arms = CREDIT_ARMS
+    elif args.hover_replication:
+        arms = {arm: ARMS[arm] for arm in ("baseline", "hover_only")}
+    else:
+        arms = ARMS
+    pilot = {**PILOT_SUCCESS, "position_m": .020} if args.accuracy_followup else PILOT_SUCCESS
+    if args.precision_followup:
+        # Keep terminal feedback observable with a stochastic training policy.
+        pilot = {**source_config["goal_task_v2"]["success"], "position_m": .020,
+                 "linear_speed_m_s": .030, "yaw_error_deg": 1.0, "angular_speed_rad_s": .05}
+    elif args.terminal_followup or args.credit_followup:
+        pilot = {**source_config["goal_task_v2"]["success"], "linear_speed_m_s": .030,
+                 "yaw_error_deg": .75, "angular_speed_rad_s": .05}
+        if args.terminal_followup and not args.strict_position_training:
+            pilot["position_m"] = .015
+    elif args.strict_exploration_followup:
+        pilot = source_config["goal_task_v2"]["success"]
+    plan = {
+        "source": str(source), "source_config_sha256": reference["configuration_sha256"],
+        "source_checkpoint": reference["path"], "source_model_sha256": reference["model_sha256"],
+        "scoring_variants": {arm: dict(zip(SCORE_KEYS, weights, strict=True)) for arm, weights in arms.items()},
+        "train_seeds": args.train_seeds, "eval_seeds": args.eval_seeds, "steps_per_trial": args.steps,
+        "initial_distances_m": DISTANCES, "pilot_success": pilot,
+        "strict_success": source_config["goal_task_v2"]["success"],
+        "suite": "paired position–yaw PPO / PyBullet DIRECT, deterministic offline evaluation",
+    }
+    variants = {
+        arm: {"cpu_threads": 1, "checkpoint_interval": min(args.steps, 32768),
+              "goal_task_v2": {"max_episode_steps": 500, "curriculum": {"max_stage": "A"},
+                               "success": pilot, "scoring": scoring}}
+        for arm, scoring in plan["scoring_variants"].items()
+    }
+    if args.precision_followup or args.terminal_followup:
+        plan["shared_hyperparameter_overrides"] = {"learning_rate": 3e-5}
+        for variant in variants.values():
+            variant["hyperparameters"] = plan["shared_hyperparameter_overrides"]
+    if args.credit_followup:
+        plan["shared_hyperparameter_overrides"] = {"learning_rate": 3e-5, "n_steps": 1024}
+        plan["arm_hyperparameter_overrides"] = {
+            arm: {"gae_lambda": 1.0 if arm.endswith("_lambda_1") else .95} for arm in arms
+        }
+        for arm, variant in variants.items():
+            variant["hyperparameters"] = {
+                **plan["shared_hyperparameter_overrides"], **plan["arm_hyperparameter_overrides"][arm],
+            }
+    if args.strict_exploration_followup:
+        provenance_file = source / "provenance.json"
+        raw = provenance_file.read_bytes()
+        provenance = json.loads(raw)
+        if (provenance["prepared"]["checkpoint"] != reference["path"]
+                or provenance["prepared"]["model_file"]["sha256"] != reference["model_sha256"]
+                or provenance["source"]["std_factor"] != .015625):
+            parser.error("the strict study requires the verified 1/64 exploration source")
+        plan["initial_exploration"] = {"std_factor": .015625, "provenance_sha256": sha256(raw).hexdigest()}
+        plan["shared_hyperparameter_overrides"] = {"learning_rate": 3e-6, "n_steps": 1024, "gae_lambda": 1.0}
+        for variant in variants.values():
+            variant["hyperparameters"] = plan["shared_hyperparameter_overrides"]
+    protocol_file = root / "protocol.json"
+    if args.resume and json.loads(protocol_file.read_text()) != plan:
+        raise ValueError("Saved study protocol differs from the requested protocol.")
+    expected = {seed: {arm: freeze_fork_config(source_config, steps=args.steps, seed=seed, changes=changes)
+                       for arm, changes in variants.items()} for seed in args.train_seeds}
+    if args.plan_only:
+        print(json.dumps(plan, ensure_ascii=False, indent=2, allow_nan=False))
+        return
+
+    if not args.resume:
+        with training_slot():
+            pass
+    registry = experiment_registry(root)
+    if args.resume:
+        copied = verify_fork_checkpoint(registry.run_path(source.name), source_config, args.checkpoint)
+        if copied != reference:
+            raise ValueError("Saved study source checkpoint differs from the original.")
+        registry.reconcile()
+    else:
+        copy_source(registry, source, source_config, reference)
+        record(protocol_file, plan)
+    trial_file = root / "trials.json"
+    runs = json.loads(trial_file.read_text()) if args.resume and trial_file.is_file() else {}
+    for seed in args.train_seeds:
+        trials = runs.setdefault(str(seed), {})
+        for arm, changes in variants.items():
+            label = f"{arm} · {seed}"
+            config = expected[seed][arm]
+            existing = registered_fork(registry, source.name, label, config) if args.resume else None
+            if arm in trials:
+                cached = trials[arm]
+                if existing is None or existing["id"] != cached["run_id"] or existing["status"] != "completed":
+                    raise ValueError(f"Saved evaluation has no matching completed trial: {label}.")
+                manifest = verify_fork_checkpoint(registry.run_path(existing["id"]), config,
+                                                  Path(cached["checkpoint"]).name)
+                if (manifest["step"], manifest["configuration_sha256"], manifest["model_sha256"]) != (
+                    args.steps, cached["config_sha256"], cached["model_sha256"]
+                ):
+                    raise ValueError(f"Saved evaluation checkpoint no longer matches: {label}.")
+                continue
+            if existing is None:
+                run_id = launch_trial(registry, source.name, args, seed, label, changes)
+                print(f"{seed} {arm} {run_id} started", flush=True)
+            else:
+                run_id = existing["id"]
+                if existing["status"] == "interrupted":
+                    control_experiment(registry, run_id, "resume")
+            if wait_completed(registry, run_id) != args.steps:
+                raise RuntimeError(f"{run_id}: completed with an unexpected step count.")
+            detail = registry.detail(run_id)
+            checkpoint = Path(detail["checkpoints"][0]["path"]).name
+            verified = evaluate(registry.run_path(run_id), config, checkpoint, args.eval_seeds, plan["strict_success"])
+            trials[arm] = {"run_id": run_id, **verified}
+            record(trial_file, runs)
+            print(f"{seed} {arm} {verified['evaluations']['matched_pilot']['overall']}", flush=True)
+    assert verify_fork_checkpoint(source, source_config, args.checkpoint) == reference
+    comparison = compare(runs, arms)
+    if args.accuracy_followup or args.precision_followup:
+        comparison["bonuses_at_fixed_position_weight"] = compare(
+            runs, ("position_only", "position_and_bonuses"), reference_arm="position_only",
+        )
+    elif args.terminal_followup or args.strict_exploration_followup:
+        comparison["early_bonus_at_fixed_hover_bonus"] = compare(
+            runs, ("hover_only", "early_and_hover"), reference_arm="hover_only",
+        )
+    elif args.credit_followup:
+        comparison["bonus_effect_at_lambda_1"] = compare(
+            runs, ("baseline_lambda_1", "early_and_hover_lambda_1"), reference_arm="baseline_lambda_1",
+        )
+    record(root / "comparison.json", comparison)
+
+
+if __name__ == "__main__":
+    main()

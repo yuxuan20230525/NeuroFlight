@@ -1,0 +1,17 @@
+{
+  "max_episode_steps": 7500,
+  "trajectory": {
+    "version":"trajectory-v2",
+    "variant":"velocity",
+    "settle_steps":100,
+    "rmse_m":0.30, "peak_m":0.65, "waypoint_m":0.30,
+    "guidance":{"version":"velocity-lead-v1","enabled":false,"forward_s":0,"lateral_s":0,"max_offset_m":1},
+    "motion":{"position_scale_m":0.08,"angular_scale_rad_s":0.12,"yaw_scale_deg":4,"hold_anchor":true,
+              "yaw_modes":["fixed","tangent","independent"]},
+    "stages":[
+      {"shape":"random","span_m":5,"segment_steps":600,"repeats":11,"bend":0.03,"waves":1.7},
+      {"shape":"random","span_m":5,"segment_steps":600,"repeats":11,"bend":0.11,"waves":3.1},
+      {"shape":"random","span_m":5,"segment_steps":600,"repeats":11,"bend":0.15,"waves":4.1}
+    ]
+  }
+}

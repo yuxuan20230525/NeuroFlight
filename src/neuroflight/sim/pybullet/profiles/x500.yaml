@@ -1,0 +1,104 @@
+name: x500
+units: SI
+body_frame: FLU
+world_frame: Z-up
+
+source:
+  description: PX4 X500 simulation parameters with the rotors lumped at their zero-angle SDF poses.
+  repository: https://github.com/PX4/PX4-gazebo-models
+  revision: bb0b9cf974acf4f1bcb5f5fcf80b88841562dea9
+  image: ghcr.io/px4/px4-sitl-gazebo@sha256:4c08a74fc160a861bf41accb56c5cd212cef72109d178cbad63817842ca4c0bf
+  files:
+    - path: models/x500/model.sdf
+      sha256: cb76a4afd439f253a8c516b1fcd3528f80347619cfa46bebb620557054fbf125
+    - path: models/x500_base/model.sdf
+      sha256: e807dca3406f7cd5cb3d545898601c3ec17e0e5242e25cf467a69df1812cf436
+    - path: worlds/default.sdf
+      sha256: 457a363a22c437b788a4aaf1e2335aa149efce4e5b988cdc108065663cd879b2
+
+physics:
+  gravity: 9.8
+  physics_dt: 0.004
+  control_substeps: 5
+
+# Positions are in the base-link frame. Each inertia is about that element's
+# center of mass in body axes. Position order follows the SDF motor numbers.
+mass_elements:
+  - name: base_link
+    mass: 2.0
+    position: [0.0, 0.0, 0.0]
+    inertia:
+      - [0.02166666666666667, 0.0, 0.0]
+      - [0.0, 0.02166666666666667, 0.0]
+      - [0.0, 0.0, 0.04000000000000001]
+  - name: rotor_0
+    mass: &rotor_mass 0.016076923076923075
+    position: &rotor_0 [0.174, -0.174, 0.06]
+    inertia: &rotor_inertia
+      - [3.8464910483993325e-07, 0.0, 0.0]
+      - [0.0, 2.6115851691700804e-05, 0.0]
+      - [0.0, 0.0, 2.649858234714004e-05]
+  - name: rotor_1
+    mass: *rotor_mass
+    position: &rotor_1 [-0.174, 0.174, 0.06]
+    inertia: *rotor_inertia
+  - name: rotor_2
+    mass: *rotor_mass
+    position: &rotor_2 [0.174, 0.174, 0.06]
+    inertia: *rotor_inertia
+  - name: rotor_3
+    mass: *rotor_mass
+    position: &rotor_3 [-0.174, -0.174, 0.06]
+    inertia: *rotor_inertia
+
+rotors:
+  - name: rotor_0
+    position: *rotor_0
+    spin: ccw
+    thrust_coefficient: &thrust_coefficient 8.54858e-06
+    max_speed: &max_speed 1000.0
+    yaw_moment_per_thrust: &moment 0.016
+    time_constant_up: &time_up 0.0125
+    time_constant_down: &time_down 0.025
+  - name: rotor_1
+    position: *rotor_1
+    spin: ccw
+    thrust_coefficient: *thrust_coefficient
+    max_speed: *max_speed
+    yaw_moment_per_thrust: *moment
+    time_constant_up: *time_up
+    time_constant_down: *time_down
+  - name: rotor_2
+    position: *rotor_2
+    spin: cw
+    thrust_coefficient: *thrust_coefficient
+    max_speed: *max_speed
+    yaw_moment_per_thrust: *moment
+    time_constant_up: *time_up
+    time_constant_down: *time_down
+  - name: rotor_3
+    position: *rotor_3
+    spin: cw
+    thrust_coefficient: *thrust_coefficient
+    max_speed: *max_speed
+    yaw_moment_per_thrust: *moment
+    time_constant_up: *time_up
+    time_constant_down: *time_down
+
+# Base collision geometry as full box side lengths, translated to COM by Bullet.
+collisions:
+  - size: [0.35355339059327373, 0.35355339059327373, 0.05]
+    position: [0.0, 0.0, 0.007]
+    rpy: [0.0, 0.0, 0.0]
+  - size: [0.015, 0.015, 0.21]
+    position: [0.0, -0.098, -0.123]
+    rpy: [-0.35, 0.0, 0.0]
+  - size: [0.015, 0.015, 0.21]
+    position: [0.0, 0.098, -0.123]
+    rpy: [0.35, 0.0, 0.0]
+  - size: [0.25, 0.015, 0.015]
+    position: [0.0, -0.132, -0.2195]
+    rpy: [0.0, 0.0, 0.0]
+  - size: [0.25, 0.015, 0.015]
+    position: [0.0, 0.132, -0.2195]
+    rpy: [0.0, 0.0, 0.0]

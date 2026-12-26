@@ -1,0 +1,71 @@
+{
+  "max_episode_steps": 7500,
+  "trajectory": {
+    "version": "trajectory-v2",
+    "variant": "velocity",
+    "settle_steps": 100,
+    "rmse_m": 0.05,
+    "peak_m": 0.2,
+    "waypoint_m": 0.1,
+    "guidance": {
+      "version": "velocity-lead-v1",
+      "enabled": false,
+      "forward_s": 0,
+      "lateral_s": 0,
+      "max_offset_m": 1
+    },
+    "motion": {
+      "position_scale_m": 0.05,
+      "angular_scale_rad_s": 0.12,
+      "yaw_scale_deg": 3.0,
+      "yaw_modes": [
+        "fixed",
+        "tangent",
+        "independent"
+      ],
+      "hold_anchor": true
+    },
+    "stages": [
+      {
+        "shape": "weave-v1",
+        "span_m": 5,
+        "segment_steps": 600,
+        "repeats": 11,
+        "curvature_max_m_inv": 1.36,
+        "turn_span_m": 1.68,
+        "height_amplitude_m": 0.1,
+        "height_wavelength_m": 14.0
+      },
+      {
+        "shape": "weave-v1",
+        "span_m": 5,
+        "segment_steps": 600,
+        "repeats": 11,
+        "curvature_max_m_inv": 1.58,
+        "turn_span_m": 1.4,
+        "height_amplitude_m": 0.2,
+        "height_wavelength_m": 10.0
+      },
+      {
+        "shape": "weave-v1",
+        "span_m": 5,
+        "segment_steps": 600,
+        "repeats": 11,
+        "curvature_max_m_inv": 1.85,
+        "turn_span_m": 1.1,
+        "height_amplitude_m": 0.35,
+        "height_wavelength_m": 7.0
+      }
+    ],
+    "p95_m": 0.1,
+    "yaw_rmse_deg": 3.0,
+    "yaw_peak_deg": 10.0,
+    "tracking_rewards": {
+      "joint": 0.05,
+      "waypoint": 0.5,
+      "tail": 0.08,
+      "position_peak": 0.2,
+      "yaw_peak": 0.15
+    }
+  }
+}

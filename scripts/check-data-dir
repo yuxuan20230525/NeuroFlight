@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+import os
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+import tomllib
+
+project = Path(__file__).resolve().parent.parent
+config_dir = project / "configs"
+with (config_dir / "default.toml").open("rb") as config:
+    settings = tomllib.load(config)["experiment"]
+
+local_config = config_dir / "local.toml"
+if local_config.is_file():
+    with local_config.open("rb") as config:
+        settings.update(tomllib.load(config)["experiment"])
+
+configured_dir = (project / settings["data_dir"]).resolve()
+try:
+    selected_dir = Path(os.environ.get("NEUROFLIGHT_DATA_DIR", configured_dir)).expanduser().resolve()
+    uses_configured_disk = selected_dir == configured_dir or configured_dir in selected_dir.parents
+    if settings["require_mount"] and uses_configured_disk and not configured_dir.is_mount():
+        raise OSError(f"实验数据盘尚未挂载到 {configured_dir}")
+    selected_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".neuroflight-check-", dir=selected_dir) as temp_dir:
+        marker = Path(temp_dir) / "write-check"
+        expected = b"NeuroFlight\n"
+        marker.write_bytes(expected)
+        if marker.read_bytes() != expected:
+            raise OSError("实验数据目录读写校验失败")
+except OSError as error:
+    raise SystemExit(f"NeuroFlight 存储检查失败：{error}") from error
+
+free_gib = shutil.disk_usage(selected_dir).free / (1 << 30)
+print(f"NeuroFlight 实验目录：{selected_dir} · 可用 {free_gib:.1f} GiB · 读写正常")

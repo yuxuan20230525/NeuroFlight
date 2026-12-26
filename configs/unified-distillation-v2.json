@@ -1,0 +1,26 @@
+{
+  "version": "local-response-v2",
+  "blocked_status": "153727b0433431e5883da672983d2df27948fc964c1b1aa72372d59085dd046e",
+  "prior_comparison": "84bdbdea6e90cd12b95b9a1dbf5485dd49f535534c65822ebc57ad3244f4d19d",
+  "prior_distillation": "1bd9529d75be0a42ab3e7a12aa0c73e4c42f84a53671299b0462efc9580506e8",
+  "prior_ledger": "e8dc7395cc17ba85827cddc0ab89499b868c5665593ee128fac342d64727f6e0",
+  "data": {
+    "fit": "6f951595e246c8937a8a5ad63657298ebfe7c82505677ee7314dff89da845683",
+    "dev": "1e386c635bad3e89fb844100de21a56e1372db101c979bcf0bc6ae5d961a6c53"
+  },
+  "epsilon": 0.0005,
+  "response_iterations": 500,
+  "response_lr": 0.003,
+  "doublings": 9,
+  "perturbation_scale": [0.1,0.1,0.1,0.04,0.04,0.2,0.4,0.4,0.4,0.2,0.2,0.7,0.02,0.02,0.02,0.02],
+  "response_weight": [1,1,1,0.04,0.04,0.7,0.012,0.012,0.012,0.0003,0.0003,0.0003,0,0,0,0],
+  "lag": 40,
+  "pole_target": 0.976,
+  "pole_penalty": 8000,
+  "effort_regularizer": 0.002,
+  "deviation": 0.15,
+  "max_grad": 3,
+  "batch": 256,
+  "delta_penalty": 0.0001,
+  "screen_seed": 8640001
+}

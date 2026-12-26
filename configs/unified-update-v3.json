@@ -1,0 +1,24 @@
+{
+  "version": "ppo-update-v3",
+  "learning_rate": 3e-06,
+  "prior_learning_rate": 0.0003,
+  "v1": {
+    "protocol.json": "c6c90236b28e52d6062f5efb017a60cb447cde3a959e7bad5402e2ede6381ca1",
+    "comparison.json": "84bdbdea6e90cd12b95b9a1dbf5485dd49f535534c65822ebc57ad3244f4d19d",
+    "status.json": "153727b0433431e5883da672983d2df27948fc964c1b1aa72372d59085dd046e",
+    "pilot-A.json": "3851761f65c1cfc0fd8bc700bd3fb8c896e7cbe1675c6d74c1e6cd9b2c57223a",
+    "pilot-B.json": "16dccc03bf3702fd4acfa21bdd3b8e878d689224a38a894694fa44c255837707",
+    "pilot-C.json": "7504600115051fc01b58522a3d09b43c8211d2bbfeaa2d758698ae8bbb8924ca",
+    "A.npz": "4d8504ab109ccb3a7c2af992e1f7be96242d23f20df6d5f468856894e23b9840",
+    "C.npz": "e3656aa1a4868abf08bdcb5b49e2bc60061eeb35b7f413b6c27618cdf9019ff6"
+  },
+  "v2": {
+    "protocol.json": "e58c44f9a529d90ba3d6469f9c1e85caab7ed59072979c4570464c81405ed88d",
+    "status.json": "f29d58e66c4deeabd82d92e41b7edf7f9312e45ffd48875b3677817e081f4dd0",
+    "pilot-B.json": "b4ac9ca3cdb3d21bc7b56461499e06c5a9cb41c49416918fdc7a7aa215c87ae7",
+    "comparison.json": "b974ee52346d358bc3f02a2cda25a5a3a69c10c9f4a8871077ba2a6aa0ab1db3",
+    "distillation.json": "753c6901b83a6d124ec63db208fe26e063599403c363930a67050a118ca74169",
+    "closed-loop.json": "da4638daae070a6b7a743078aa08e0c932c131a8ebccddecc54903a41e439e6b",
+    "B.npz": "1d4092e5d9efdfc0a22a6ecc4cd303e14740658b70b681a45cdfbe34e2fc8a96"
+  }
+}

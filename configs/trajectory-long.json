@@ -1,0 +1,10 @@
+{
+  "max_episode_steps": 7500,
+  "trajectory": {
+    "stages": [
+      {"shape":"line","span_m":1,"segment_steps":300,"repeats":4},
+      {"shape":"line","span_m":2,"segment_steps":350,"repeats":8},
+      {"shape":"line","span_m":5,"segment_steps":600,"repeats":11}
+    ]
+  }
+}

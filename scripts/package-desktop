@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Ubuntu 24.04 / amd64. No user data, editable venv or installer-time downloads.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+repo=$PWD
+export RUSTFLAGS="${RUSTFLAGS:---remap-path-prefix=$HOME=/build}"
+export PATH="$repo/.local/uv:$repo/.local/node/bin:$PATH"
+export UV_CACHE_DIR="$repo/.local/uv-cache" UV_PROJECT_ENVIRONMENT="$repo/.local/desktop-prod"
+export UV_PYTHON_DOWNLOADS=never
+version=$(.venv/bin/python -B -c 'from neuroflight.desktop import VERSION; print(VERSION)')
+test "$(uname -m)" = x86_64
+grep -qFx "version = \"$version\"" desktop/Cargo.toml
+mkdir -p release build
+if [[ ${1:-} != --stage-only ]]; then
+  (cd frontend && npm run build)
+  cargo build --manifest-path desktop/Cargo.toml --locked --release
+fi
+uv sync --frozen --no-editable --no-dev --python "$repo/.local/python/bin/python3.11" --reinstall-package neuroflight
+stage=$(mktemp -d "$repo/build/nf.XXXXXX")
+app="$stage/opt/neuroflight"
+mkdir -p "$app" "$stage/DEBIAN" "$stage/usr/bin"
+install -m755 "${CARGO_TARGET_DIR:-desktop/target}/release/neuroflight-desktop" "$app/"
+ln -s /opt/neuroflight/neuroflight-desktop "$stage/usr/bin/neuroflight-desktop"
+install -Dm644 desktop/neuroflight.desktop "$stage/usr/share/applications/neuroflight.desktop"
+install -Dm644 desktop/icons/icon.png "$stage/usr/share/icons/hicolor/256x256/apps/neuroflight.png"
+install -Dm644 LICENSE "$stage/usr/share/doc/neuroflight/copyright"
+cp -R frontend/dist "$app/frontend"
+cp -R docs examples README.md NOTICE LICENSE SECURITY.md CONTRIBUTING.md ROADMAP.md "$app/"
+.venv/bin/python -B scripts/dependency-notices.py "$app/third-party"
+archive=.local/downloads/cpython-3.11.18-20261124-linux-x64.tar.gz
+echo "ef0764e884b5e123692281b91bf388f8ebfd0afb41d6a212bb4f2779e51abf0e  $archive" |sha256sum -c -
+tar -xzf "$archive" -C "$app"
+site=lib/python3.11/site-packages
+cp -a "$UV_PROJECT_ENVIRONMENT/$site/." "$app/python/$site/"
+find "$app" -type f \( -name '*.pyc' -o -name direct_url.json -o -name uv_cache.json \) -delete
+find "$app" -type d -name __pycache__ -empty -delete
+# Do not ship unused, separately licensed demonstration meshes or sound assets.
+rm -rf "$app/python/$site/pybullet_data" "$app/python/$site/pybullet_envs" "$app/python/$site/pybullet_examples" "$app/python/$site/pybullet_robots"
+"$app/python/bin/python3.11" -I -B -c 'from neuroflight.desktop import VERSION; from neuroflight.sdk import make_env; from neuroflight.training.artifacts import runtime_versions;print(VERSION,runtime_versions())'
+cat >"$stage/DEBIAN/control" <<EOF
+Package: neuroflight
+Version: $version
+Architecture: amd64
+Maintainer: NeuroFlight contributors <yuxuan20230525@users.noreply.github.com>
+Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64, libgl1, libx11-6, libstdc++6, libgcc-s1, libgomp1, openssl, ca-certificates, xdg-utils, libnotify-bin, zenity
+Installed-Size: $(du -sk "$app" |cut -f1)
+Section: science
+Priority: optional
+Description: NeuroFlight simulation-only quadrotor and PPO workstation
+EOF
+chmod 755 "$stage"
+chmod -R go-w "$stage"
+ln -sfn "$(basename "$stage")" build/desktop-stage
+if [[ ${1:-} == --stage-only ]]; then exit; fi
+dpkg-deb --root-owner-group --threads-max=3 -Zxz -z3 -b "$stage" "release/neuroflight_${version}_amd64.deb"

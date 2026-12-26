@@ -1,0 +1,61 @@
+:root[data-accent="indigo"] {--accent:#4f46e5;--accent-ink:#4338ca}
+:root[data-accent="blue"] {--accent:#1566bd;--accent-ink:#0d529f}
+:root[data-accent="rose"] {--accent:#c32965;--accent-ink:#ae1a53}
+:root[data-theme="dark"] {
+  color-scheme:dark;
+  --page:#19191e;--surface:#212127;--panel:#24242b;--surface-hover:#31313a;
+  --title:#faf9fd;--ink:#eeeef4;--muted:#b7b6c4;--line:#383842;--line-strong:#4b4b56;
+  --accent-ink:color-mix(in srgb,var(--accent) 40%,white);
+  --success:#81d598;--success-wash:#163c28;--success-line:#305f43;
+  --warning:#f2c281;--warning-wash:#372b20;--warning-line:#735230;
+  --error:#ffa4aa;--error-wash:#411f29;--error-line:#6f3348;--error-hover:#502534;
+  --axis-x:#ffaba1;--axis-z:#8ab6ff;--scene:#22212b;
+}
+:root[data-accent]{
+  --accent-wash:color-mix(in srgb,var(--accent) 10%,var(--panel));
+  --accent-line:color-mix(in srgb,var(--accent) 30%,var(--panel));
+  zoom:var(--app-zoom,1);
+}
+:root[data-theme] body, .workspace-side nav a, .settings-page :is(input,button,select),
+.workspace-content :is(.action-button,.form-feedback,label,input,select,textarea) {font-size:var(--text-size,14px)}
+.workspace-shell,.workspace-side {min-height:calc(100dvh / var(--app-zoom,1))}
+.workspace-side {height:calc(100dvh / var(--app-zoom,1));overflow-y:auto}
+.workspace-side .workspace-toggle {right:2px}
+.workspace-service {margin-top:0}
+.settings-link {display:flex;align-items:center;gap:9px;margin-top:auto;min-height:40px;padding:9px;border-radius:9px;text-decoration:none;color:var(--ink);font-size:var(--text-size,14px)}
+.settings-link svg {width:19px;height:19px}
+.settings-link:hover,.settings-nav button:hover {background:var(--surface-hover)}
+.settings-link[aria-current],.settings-nav button[aria-current] {background:var(--accent-wash);color:var(--accent-ink);font-weight:600}
+.boot-note {padding:44px;color:var(--muted);text-align:center}
+.settings-page {max-width:1150px;margin:0 auto}
+.settings-hint,.settings-row p {color:var(--muted);font-size:calc(var(--text-size,14px) - 1px);margin:4px 0 0;line-height:1.65;overflow-wrap:anywhere}
+.settings-layout {display:grid;grid-template-columns:minmax(140px,185px) minmax(0,1fr);gap:clamp(18px,4vw,54px);align-items:start}
+.settings-nav {position:sticky;top:20px;display:flex;flex-direction:column;gap:3px}
+.settings-nav input {margin:0 0 12px;background:var(--surface);padding:10px;width:100%;border-radius:10px}
+.settings-nav button {background:none;border:0;border-radius:8px;padding:9px 12px;text-align:left;color:var(--ink);cursor:pointer}
+.settings-main {min-width:0}
+.settings-main section {margin-bottom:28px}
+.settings-main section h2 {padding:3px 0 16px;margin:0;border-bottom:1px solid var(--line);font-size:19px}
+.settings-main fieldset {padding:0;border:0;margin:0;min-width:0}
+.settings-row {display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:80px;padding:17px 0;border-bottom:1px solid var(--line);font-size:var(--text-size)}
+.setting-title {color:var(--title);font-weight:550}
+.settings-row>div:first-child {min-width:0}
+.settings-row input:not([type=checkbox]),.settings-row select {width:160px;max-width:100%;border:1px solid var(--line-strong);border-radius:8px;padding:8px;background:var(--panel);color:var(--ink)}
+.settings-row input[role=switch] {flex:0 0 38px;appearance:none;width:38px;height:22px;border-radius:16px;background:var(--line-strong);cursor:pointer;border:0;padding:3px}
+.settings-row input[role=switch]:checked {background:var(--accent)}
+.settings-row input[role=switch]::before {content:'';display:block;background:white;width:16px;height:16px;border-radius:50%}
+.settings-row input[role=switch]:checked::before {transform:translateX(16px)}
+.settings-row input:disabled {opacity:.55;cursor:default}
+.settings-row a,.settings-row code,.settings-row strong {color:var(--accent-ink);white-space:nowrap}
+.settings-row .action-button {flex-shrink:0}
+.settings-actions {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.settings-footer {position:sticky;bottom:0;background:var(--page);padding:12px 0 20px}
+.settings-footer .controls-space {flex:1}
+@media(max-width:850px){
+  .workspace-side {height:auto;min-height:0;overflow:visible}
+  .settings-link {margin:0}
+  .settings-layout {grid-template-columns:minmax(0,1fr)}
+  .settings-nav {position:static;flex-direction:row;flex-wrap:wrap}
+  .settings-nav input {flex-basis:100%}
+  .settings-row {flex-wrap:wrap}
+}

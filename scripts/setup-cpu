@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+local_dir="$repo_dir/.local"
+download_dir="$local_dir/downloads"
+
+if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
+    printf '此环境需要 Linux x86_64。\n' >&2
+    exit 1
+fi
+
+mode="${1-}"
+if (( $# > 1 )); then
+    printf '用法：%s [--tools-only|--python-only]\n' "$0" >&2
+    exit 2
+fi
+
+case "$mode" in
+    ''|--tools-only|--python-only) ;;
+    *)
+        printf '用法：%s [--tools-only|--python-only]\n' "$0" >&2
+        exit 2
+        ;;
+esac
+
+mkdir -p -- "$download_dir"
+exec 9>"$local_dir/setup.lock"
+flock 9
+
+install_runtime() (
+    set -euo pipefail
+    local target="$1"
+    local archive="$download_dir/$2"
+    local url="$3"
+    local digest="$4"
+    local stage
+
+    if [[ -d "$target" ]]; then
+        return
+    fi
+
+    stage="$(mktemp -d "$local_dir/runtime.XXXXXX")"
+    trap 'rm -rf -- "$stage"' EXIT
+    if [[ ! -f "$archive" ]] || ! printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status; then
+        curl --fail --location --retry 3 --silent --show-error --output "$stage/download" "$url"
+        printf '%s  %s\n' "$digest" "$stage/download" | sha256sum --check --status
+        mv -- "$stage/download" "$archive"
+    fi
+
+    mkdir -- "$stage/runtime"
+    tar --extract --file "$archive" --directory "$stage/runtime" --strip-components=1
+    mv -- "$stage/runtime" "$target"
+)
+
+install_runtime "$local_dir/uv" uv-0.13.10-linux-x64.tar.gz \
+    https://github.com/astral-sh/uv/releases/download/0.13.10/uv-x86_64-unknown-linux-gnu.tar.gz \
+    bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c &
+runtime_pids=("$!")
+install_runtime "$local_dir/python" cpython-3.11.18-20261124-linux-x64.tar.gz \
+    https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.11.18%2B20261124-x86_64-unknown-linux-gnu-install_only.tar.gz \
+    ef0764e884b5e123692281b91bf388f8ebfd0afb41d6a212bb4f2779e51abf0e &
+runtime_pids+=("$!")
+if [[ "$mode" != --python-only ]]; then
+    install_runtime "$local_dir/node" node-v24.22.3-linux-x64.tar.xz \
+        https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz \
+        4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb &
+    runtime_pids+=("$!")
+fi
+
+failed=0
+for pid in "${runtime_pids[@]}"; do
+    wait "$pid" || failed=1
+done
+if (( failed )); then
+    printf '安装锁定版本的运行时失败。\n' >&2
+    exit 1
+fi
+
+export UV_CACHE_DIR="$local_dir/uv-cache"
+export UV_PROJECT_ENVIRONMENT="$repo_dir/.venv"
+
+uv_version="$("$local_dir/uv/uv" --version)"
+[[ "$uv_version" == 'uv 0.13.10' || "$uv_version" == 'uv 0.13.10 ('* ]]
+[[ "$("$local_dir/python/bin/python3.11" --version)" == 'Python 3.11.18' ]]
+
+if [[ "$mode" != --python-only ]]; then
+    export PATH="$local_dir/node/bin:$PATH"
+    export npm_config_cache="$local_dir/npm-cache"
+    export npm_config_userconfig=/dev/null
+    export npm_config_globalconfig="$local_dir/npm-globalrc"
+    [[ "$(node --version)" == 'v24.22.3' ]]
+    [[ "$(npm --version)" == '11.19.1' ]]
+fi
+
+if [[ "$mode" != --tools-only ]]; then
+    "$local_dir/uv/uv" --directory "$repo_dir" sync --locked --no-build --group dev \
+        --python "$local_dir/python/bin/python3.11"
+fi
+
+if [[ -z "$mode" ]]; then
+    npm --prefix "$repo_dir/frontend" ci --include=dev --no-audit --no-fund
+fi

@@ -1,0 +1,52 @@
+services:
+  sitl:
+    image: ghcr.io/px4/px4-sitl-gazebo@sha256:4c08a74fc160a861bf41accb56c5cd212cef72109d178cbad63817842ca4c0bf
+    platform: linux/amd64
+    entrypoint: ["/opt/px4-gazebo/bin/px4"]
+    command: ["-d"]
+    init: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      HEADLESS: "1"
+      PX4_GZ_NO_FOLLOW: "1"
+      PX4_GZ_WORLD: default
+      PX4_SIM_MODEL: gz_x500
+      PX4_UXRCE_DDS_PORT: "8888"
+      ROS_DOMAIN_ID: "42"
+    networks: [simulation]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          topics=$$(gz topic -l) &&
+          printf '%s\n' "$$topics" | grep -Fxq /world/default/clock &&
+          printf '%s\n' "$$topics" | grep -q '^/world/default/model/x500_0/'
+      interval: 4s
+      timeout: 5s
+      start_period: 10s
+      retries: 20
+
+  smoke:
+    image: neuroflight-sitl-smoke:px4-1.18.0-jazzy
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile
+    init: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      sitl:
+        condition: service_healthy
+    network_mode: service:sitl
+    environment:
+      ROS_DOMAIN_ID: "42"
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+
+networks:
+  simulation:
+    driver: bridge
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated

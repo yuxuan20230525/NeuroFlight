@@ -1,0 +1,16 @@
+NeuroFlight
+Copyright 2026 NeuroFlight contributors
+Original code is distributed under the Apache License, Version 2.0.
+
+Third-party dependencies remain under their own terms. The desktop package includes
+the Python runtime and libraries with their bundled licenses and metadata. Frontend
+and native dependency notices are collected at build time. Dependency versions are
+recorded in uv.lock, frontend/package-lock.json and desktop/Cargo.lock.
+
+The X500 parameter profile is derived from PX4/PX4-gazebo-models.
+The source revision, file digests and transformations are documented in
+docs/adr/0001-x500-provenance.md and the X500 profile. No PX4 binaries or firmware
+are part of the desktop application.
+
+The PX4 Gazebo parameter source license (BSD 3-Clause) is reproduced in
+docs/licenses/PX4-gazebo-models.txt.

@@ -1,0 +1,10 @@
+{
+  "goal_task_v2": {
+    "unified": {
+      "timing": "yaw-envelope-v1",
+      "speeds_m_s": {
+        "C": [0.94, 0.97, 1.0, 1.025, 1.05]
+      }
+    }
+  }
+}

@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Publish a separate PPO v2 research checkpoint with lower initial action noise."""
+
+import argparse
+import ctypes
+from datetime import datetime, timezone
+from hashlib import sha256
+from io import BytesIO
+import json
+from math import isfinite, log
+import os
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+import torch
+
+from neuroflight.training.artifacts import MANIFEST_LIMIT_BYTES, MODEL_LIMIT_BYTES, read_local, write_json
+from neuroflight.training.checkpoints import _sync_directory, verify_fork_checkpoint
+
+
+def digest(payload):
+    return {"sha256": sha256(payload).hexdigest(), "bytes": len(payload)}
+
+
+def publish_new_directory(staged, destination):
+    # Linux RENAME_NOREPLACE protects even a concurrently created empty directory.
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(-100, os.fsencode(staged), -100, os.fsencode(destination), 1):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), destination)
+
+
+def load_weights(payload):
+    weights = torch.load(BytesIO(payload), map_location="cpu", weights_only=True)
+    if not isinstance(weights, dict) or not all(
+        isinstance(tensor, torch.Tensor) and torch.isfinite(tensor).all() for tensor in weights.values()
+    ):
+        raise ValueError("The PPO checkpoint does not contain a finite policy state dict.")
+    return weights
+
+
+def same_tensor(before, after):
+    return before.dtype == after.dtype and before.shape == after.shape and torch.equal(
+        before.contiguous().reshape(-1).view(torch.uint8), after.contiguous().reshape(-1).view(torch.uint8),
+    )
+
+
+def scale_policy(payload, factor):
+    with ZipFile(BytesIO(payload)) as original:
+        metadata = json.loads(original.read("data"))
+        if metadata.get("use_sde") is not False:
+            raise ValueError("This research source requires PPO's diagonal Gaussian policy without gSDE.")
+        weights = load_weights(original.read("policy.pth"))
+        original_log_std = weights.get("log_std")
+        if (original_log_std is None or original_log_std.shape != (4,) or not original_log_std.is_floating_point()
+                or not any(key.startswith("action_net.") for key in weights)
+                or not any(key.startswith("value_net.") for key in weights)):
+            raise ValueError("Expected a four-action PPO actor and value network.")
+        scaled_log_std = original_log_std + log(factor)
+        original_std, scaled_std = original_log_std.exp(), scaled_log_std.exp()
+        if (not (original_std > 0).all() or not (scaled_std > 0).all()
+                or not torch.isfinite(original_std).all() or not torch.isfinite(scaled_std).all()
+                or not torch.allclose(scaled_std.double(), original_std.double() * factor,
+                                      rtol=8 * torch.finfo(original_log_std.dtype).eps, atol=0)):
+            raise ValueError("The requested exploration scale is outside the supported precision.")
+        edited_weights = type(weights)(weights)
+        if hasattr(weights, "_metadata"):
+            edited_weights._metadata = weights._metadata
+        edited_weights["log_std"] = scaled_log_std
+
+        state = BytesIO()
+        torch.save(edited_weights, state)
+        result = BytesIO()
+        member_hashes = {}
+        with ZipFile(result, mode="w") as edited:
+            for entry in original.infolist():
+                name = entry.filename
+                data = state.getvalue() if name == "policy.pth" else original.read(name)
+                if name != "policy.pth":
+                    member_hashes[name] = digest(data)
+                edited.writestr(entry, data)
+
+        with ZipFile(result) as edited:
+            actual = load_weights(edited.read("policy.pth"))
+            if actual.keys() != weights.keys() or not all(
+                same_tensor(edited_weights[key], actual[key]) for key in weights
+            ):
+                raise ValueError("Policy tensor verification failed after serialization.")
+            if [key for key in weights if not same_tensor(weights[key], actual[key])] != ["log_std"]:
+                raise ValueError("The prepared model must differ only in log_std.")
+            if any(digest(edited.read(name)) != expected for name, expected in member_hashes.items()):
+                raise ValueError("A non-policy archive member changed.")
+
+    return result.getvalue(), {
+        "std_factor": factor, "log_std_offset": log(factor),
+        "original_log_std": original_log_std.tolist(), "prepared_log_std": scaled_log_std.tolist(),
+        "original_std": original_std.tolist(), "prepared_std": scaled_std.tolist(),
+        "unchanged_policy_tensors": sorted(weights.keys() - {"log_std"}),
+        "unchanged_archive_members": member_hashes,
+    }
+
+
+def prepare(source, checkpoint_id, destination, factor, protocol):
+    config_bytes = read_local(source / "configuration.json", MANIFEST_LIMIT_BYTES)
+    config = json.loads(config_bytes)
+    if config["algo"] != "ppo" or "goal_task_v2" not in config:
+        raise ValueError("The research source must be a position–yaw PPO v2 experiment.")
+    verified = verify_fork_checkpoint(source, config, checkpoint_id)
+    original_checkpoint = source / verified["path"]
+    original_manifest = read_local(original_checkpoint / "manifest.json", MANIFEST_LIMIT_BYTES)
+    original_model = read_local(original_checkpoint / "model.zip", MODEL_LIMIT_BYTES)
+    manifest = json.loads(original_manifest)
+    if (manifest["config_sha256"] != verified["configuration_sha256"]
+            or manifest["files"]["model.zip"] != digest(original_model)
+            or manifest["files"]["model.zip"]["sha256"] != verified["model_sha256"]):
+        raise ValueError("The selected source changed after verification.")
+    model, exploration = scale_policy(original_model, factor)
+    lineage = {
+        "kind": "ppo-v2-diagonal-gaussian-initial-noise",
+        "source_dir": str(source), "source_run_id": source.name,
+        "checkpoint_id": checkpoint_id, "step": verified["step"],
+        "configuration_sha256": verified["configuration_sha256"],
+        "configuration_file": digest(config_bytes), "manifest_file": digest(original_manifest),
+        "model_file": digest(original_model), "changed_policy_tensor": "log_std",
+        "std_factor": factor, "original_std": exploration["original_std"],
+        "prepared_std": exploration["prepared_std"],
+    }
+    protocol_bytes = read_local(protocol, MANIFEST_LIMIT_BYTES) if protocol is not None else None
+    if protocol_bytes is not None:
+        lineage["protocol"] = {"source_file": str(protocol), "published_file": "research-protocol",
+                               **digest(protocol_bytes)}
+
+    with TemporaryDirectory(prefix=".prepared-ppo-source-", dir=destination.parent) as temporary:
+        staged = Path(temporary) / destination.name
+        target_checkpoint = staged / verified["path"]
+        target_checkpoint.mkdir(parents=True)
+        (staged / "configuration.json").write_bytes(config_bytes)
+        (target_checkpoint / "model.zip").write_bytes(model)
+        manifest["created_at"] = datetime.now(timezone.utc).isoformat()
+        manifest["files"] = {"model.zip": digest(model)}
+        manifest["research_source"] = lineage
+        manifest_path = target_checkpoint / "manifest.json"
+        write_json(manifest_path, manifest)
+        if protocol_bytes is not None:
+            (staged / "research-protocol").write_bytes(protocol_bytes)
+
+        prepared = verify_fork_checkpoint(staged, config, checkpoint_id)
+        for key in ("step", "updates", "episode_count", "configuration_sha256", "curriculum_state"):
+            if prepared[key] != verified[key]:
+                raise ValueError(f"The prepared checkpoint changed the frozen {key}.")
+        if (read_local(source / "configuration.json", MANIFEST_LIMIT_BYTES) != config_bytes
+                or read_local(original_checkpoint / "manifest.json", MANIFEST_LIMIT_BYTES) != original_manifest
+                or read_local(original_checkpoint / "model.zip", MODEL_LIMIT_BYTES) != original_model):
+            raise ValueError("Source files changed while preparing the research checkpoint.")
+        report = {
+            "source": lineage,
+            "prepared": {"source_dir": str(destination), "source_run_id": destination.name,
+                         "checkpoint_id": checkpoint_id, "checkpoint": prepared["path"],
+                         "step": prepared["step"], "configuration_sha256": prepared["configuration_sha256"],
+                         "manifest_file": digest(manifest_path.read_bytes()), "model_file": digest(model)},
+            "policy_verification": exploration,
+            "qualification": "Initial exploration only. Ordinary PPO may learn a different standard deviation. "
+                             "Fork training initializes a fresh optimizer and does not use the archived optimizer state.",
+        }
+        write_json(staged / "provenance.json", report)
+        for file in staged.rglob("*"):
+            if file.is_file():
+                with file.open("rb") as handle:
+                    os.fsync(handle.fileno())
+        for directory in (target_checkpoint, target_checkpoint.parent, staged):
+            _sync_directory(directory)
+        publish_new_directory(staged, destination)
+        _sync_directory(destination.parent)
+    return report["prepared"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-dir", type=Path, required=True)
+    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--output-dir", type=Path, required=True, help="new research source under /mnt/neuroflight-data")
+    parser.add_argument("--std-factor", type=float, required=True)
+    parser.add_argument("--protocol", type=Path, help="optional frozen research protocol to copy into the source")
+    args = parser.parse_args()
+    source = args.source_dir.resolve(strict=True)
+    destination = args.output_dir.parent.resolve(strict=True) / args.output_dir.name
+    if (Path("/mnt/neuroflight-data") not in destination.parents or destination.is_relative_to(source)
+            or not re.fullmatch(r"[\w-][\w.-]{0,127}", destination.name)
+            or destination.exists() or destination.is_symlink()):
+        parser.error("choose a unique, path-safe output directory under /mnt/neuroflight-data outside the original source")
+    if not isfinite(args.std_factor) or not 0 < args.std_factor < 1:
+        parser.error("--std-factor must be strictly between zero and one")
+    print(json.dumps(prepare(source, args.checkpoint, destination, args.std_factor, args.protocol),
+                     ensure_ascii=False, indent=2, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

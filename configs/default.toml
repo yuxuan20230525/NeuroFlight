@@ -1,0 +1,8 @@
+[runtime]
+simulation = "pybullet"
+device = "cpu"
+hardware_enabled = false
+
+[experiment]
+data_dir = "runs"
+require_mount = false

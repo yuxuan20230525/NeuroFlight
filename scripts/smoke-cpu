@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+local_dir="$repo_dir/.local"
+
+if [[ ! -x "$repo_dir/.venv/bin/python" || ! -x "$local_dir/node/bin/node" || ! -d "$repo_dir/frontend/node_modules" ]]; then
+    printf '请先运行 ./scripts/setup-cpu。\n' >&2
+    exit 1
+fi
+
+export PATH="$local_dir/node/bin:$PATH"
+export UV_CACHE_DIR="$local_dir/uv-cache"
+export UV_PROJECT_ENVIRONMENT="$repo_dir/.venv"
+export npm_config_cache="$local_dir/npm-cache"
+export npm_config_userconfig=/dev/null
+export npm_config_globalconfig="$local_dir/npm-globalrc"
+
+smoke_dir="$(mktemp -d "$local_dir/smoke.XXXXXX")"
+trap 'rm -rf -- "$smoke_dir"' EXIT
+
+"$local_dir/uv/uv" --directory "$repo_dir" sync --check --locked --no-build --offline --group dev \
+    --python "$local_dir/python/bin/python3.11"
+"$repo_dir/.venv/bin/python" -m pytest -q -s -p no:cacheprovider \
+    --basetemp "$smoke_dir/pytest" "$repo_dir/tests/test_goal0_cpu_smoke.py"
+
+cd -- "$repo_dir/frontend"
+npm ls --depth=0
+NF_SMOKE_DIR="$smoke_dir" node --input-type=module <<'JS'
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+import reactPlugin from '@vitejs/plugin-react'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import ts from 'typescript'
+import { build } from 'vite'
+
+assert.equal(process.version, 'v24.22.3')
+assert.equal(renderToStaticMarkup(React.createElement('p', null, 'CPU smoke')), '<p>CPU smoke</p>')
+assert.equal(ts.version, '5.9.3')
+const directory = await mkdtemp(path.join(process.env.NF_SMOKE_DIR, 'frontend-smoke-'))
+
+try {
+  await symlink(path.resolve('node_modules'), path.join(directory, 'node_modules'), 'dir')
+  await writeFile(path.join(directory, 'index.html'), '<div id="root"></div><script type="module" src="/main.tsx"></script>')
+  await writeFile(path.join(directory, 'main.tsx'), `
+    import { createRoot } from 'react-dom/client'
+    const label: string = 'CPU smoke'
+    createRoot(document.getElementById('root')!).render(<p>{label}</p>)
+  `)
+  await build({ root: directory, plugins: [reactPlugin()], logLevel: 'error' })
+  const html = await readFile(path.join(directory, 'dist', 'index.html'), 'utf8')
+  assert.match(html, /\/assets\/.*\.js/)
+  const assets = await readdir(path.join(directory, 'dist', 'assets'))
+  assert(assets.some((asset) => asset.endsWith('.js')))
+} finally {
+  await rm(directory, { force: true, recursive: true })
+}
+
+console.log('React 渲染及 Vite/TypeScript 构建检查通过')
+JS
