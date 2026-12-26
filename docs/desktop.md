@@ -20,7 +20,7 @@ Python 后台单独管理预览，桌面打开时不启动 Bullet 预览。退�
 
 ## 构建
 
-在 Ubuntu 24.04 amd64 准备 Rust 与 Cargo、GTK 3、WebKitGTK 4.1 的开发包、编译工具、OpenSSL、Zenity、通知服务和 dpkg-dev。构建验证使用 Rust 1.101.0，Rust、Python 与 JS 依赖由各自的锁文件固定。首次执行安装脚本会下载固定的工具和依赖。
+在 Ubuntu 24.04 amd64 准备 Rust 与 Cargo、GTK 3、WebKitGTK 4.1 的开发包、编译工具、OpenSSL、Zenity、通知服务、desktop-file-utils 和 dpkg-dev。构建验证使用 Rust 1.101.0，Rust、Python 与 JS 依赖由各自的锁文件固定。首次执行安装脚本会下载固定的工具和依赖。
 
 ```bash
 ./scripts/setup-cpu
@@ -44,3 +44,5 @@ build/desktop-stage/opt/neuroflight/neuroflight-desktop --self-test
 - `scripts/sign-desktop` 生成并验证 `release/update.json` 与 `update.sig`。下游自行发布时须替换自己的仓库地址、公钥和应用标识。
 - `scripts/publish-desktop` 使用已登录的 GitHub CLI 发布。仅配置 SSH 推送时，通过临时的 `distribute/v*` 分支向 Actions 传送已签名的安装包。工作流检查源提交、签名、版本和摘要后，在源码提交上创建 Release。完成后核验附件并删除该临时分支，不把二进制并入主分支。
 - 使用系统安装器安装更新。新版本仍需遵守历史配置、观测、奖励与检查点兼容契约，不能通过降低校验要求来兼容。
+
+[1.0 桌面版检修记录](desktop-verification.md)

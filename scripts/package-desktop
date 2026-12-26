@@ -21,6 +21,7 @@ app="$stage/opt/neuroflight"
 mkdir -p "$app" "$stage/DEBIAN" "$stage/usr/bin"
 install -m755 "${CARGO_TARGET_DIR:-desktop/target}/release/neuroflight-desktop" "$app/"
 ln -s /opt/neuroflight/neuroflight-desktop "$stage/usr/bin/neuroflight-desktop"
+desktop-file-validate desktop/neuroflight.desktop
 install -Dm644 desktop/neuroflight.desktop "$stage/usr/share/applications/neuroflight.desktop"
 install -Dm644 desktop/icons/icon.png "$stage/usr/share/icons/hicolor/256x256/apps/neuroflight.png"
 install -Dm644 LICENSE "$stage/usr/share/doc/neuroflight/copyright"
