@@ -12,7 +12,7 @@ dialog.welcome[open]{position:fixed;inset:0;box-sizing:border-box;max-width:none
     radial-gradient(ellipse 70% 55% at 34% 17%, rgb(158 136 255 / 9%), transparent),
     radial-gradient(ellipse at 78% 84%, rgb(83 194 255 / 9%), transparent);
 }
-.workspace-shell:has(> .welcome[open]) > :is(.workspace-side, .workspace-content) { visibility: hidden; }
+.workspace-shell[data-welcoming="true"] > :is(.workspace-side, .workspace-content) { visibility: hidden; }
 .particle-sky ~ dialog.welcome[open], dialog.welcome::backdrop { background: transparent; }
 .particle-sky ~ .workspace-side { background: color-mix(in srgb, var(--surface) 78%, transparent); }
 .particle-sky ~ .workspace-content :is(.overview-panel, .course-history, .dev-intro) {

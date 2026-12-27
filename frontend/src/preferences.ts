@@ -37,7 +37,7 @@ export const numberFields = {
 }
 
 const flags = {
-  welcome: true, particles: true, compact: false, oldestFirst: false, rememberWindow: true, autostart: false,
+  welcome: true, autoEnter: true, particles: true, compact: false, oldestFirst: false, rememberWindow: true, autostart: false,
   notifyCompleted: true, notifyPaused: true, notifyFailed: true, notifyStorage: true,
   worldAxes: true, bodyAxes: true, guidance: true, autoUpdate: true,
 }

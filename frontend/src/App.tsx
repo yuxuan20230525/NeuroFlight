@@ -544,7 +544,7 @@ export function App({info, warning}: {info: DesktopInfo | null; warning: string}
       delete window.neuroFlightDirty
     }
   }, [page, compact])
-  return <div className="app-shell workspace-shell" data-compact={compact}>
+  return <div className="app-shell workspace-shell" data-compact={compact} data-welcoming={showWelcome}>
     {display.particles && display.quality !== 'economy' && <ParticleSky />}
     {showWelcome && <Welcome done={closeWelcome} />}
     <WorkspaceNavigation page={page} compact={compact} toggle={toggle} onError={setMessage} />

@@ -16,3 +16,8 @@ export function chartAxes(width: number, minY: number, maxY: number, measure: (t
     xLabelWidth: (right - left - gap) / 2,
   }
 }
+
+// Round only once, after CSS zoom and device scaling, including fractional pixels.
+export function chartResolution(bounds: { width: number; height: number }, dpr: number) {
+  return { width: Math.round(bounds.width * dpr), height: Math.round(bounds.height * dpr) }
+}

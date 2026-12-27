@@ -232,6 +232,9 @@ fn show(app: &tauri::AppHandle, origin: String, token: String) -> tauri::Result<
                     zoom:document.querySelector('.zoom-bar button:nth-child(2)')?.textContent,
                     language:document.documentElement.lang,
                     greeting:!!document.querySelector('dialog.welcome[open]'),
+                    entering:!!document.querySelector('dialog.welcome[open][data-auto-enter="true"]'),
+                    visible:!!document.querySelector('.workspace-content') &&
+                      getComputedStyle(document.querySelector('.workspace-content')).visibility === 'visible',
                     sky:[...document.querySelectorAll('canvas.particle-sky')].map(c => {
                       const r = c.getBoundingClientRect()
                       return [Math.round(r.width), Math.round(r.height),getComputedStyle(c).pointerEvents]
@@ -247,7 +250,12 @@ fn show(app: &tauri::AppHandle, origin: String, token: String) -> tauri::Result<
                 if let Ok(raw) = rx.recv_timeout(Duration::from_secs(1)) {
                     let status = serde_json::from_str::<String>(&raw).unwrap_or(raw);
                     if let Ok(report) = serde_json::from_str::<Value>(&status) {
-                        if report["server"] == true && report["settings"] == true {
+                        // A first launch can legitimately wait for a name. A timed greeting must finish.
+                        if report["server"] == true
+                            && report["settings"] == true
+                            && report["entering"] == false
+                            && (report["greeting"] == true || report["visible"] == true)
+                        {
                             println!("NeuroFlight self-test {report}");
                             let _ = test.close();
                             return;

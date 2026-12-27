@@ -1,7 +1,7 @@
 import { t, tr } from './i18n.ts'
-import { useEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { subscribeDisplay } from './preferences.ts'
-import { chartAxes } from './chartAxes.ts'
+import { chartAxes, chartResolution } from './chartAxes.ts'
 
 export type Point = { x: number; y: number; segment: string }
 
@@ -15,7 +15,7 @@ export function MetricChart({ series, label, color, xDomain, yDomain, reference,
   const chart = useRef<HTMLCanvasElement>(null)
   const [hover, setHover] = useState<Point | null>(null)
   const plot = useRef<{ left: number; right: number; minX: number; maxX: number } | null>(null)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const canvas = chart.current
     if (canvas === null || series.length === 0) return
     function paint() {
@@ -23,12 +23,15 @@ export function MetricChart({ series, label, color, xDomain, yDomain, reference,
       const width = canvas.clientWidth
       const height = canvas.clientHeight
       if (width < 64 || height < 64) return
-      const ratio = Math.min(window.devicePixelRatio || 1, 2)
-      canvas.width = width * ratio
-      canvas.height = height * ratio
+      // Layout uses unzoomed CSS units. The displayed content box includes app zoom.
+      const pixels = chartResolution(canvas.getBoundingClientRect(), window.devicePixelRatio || 1)
+      if (!pixels.width || !pixels.height) return
+      if (canvas.width !== pixels.width) canvas.width = pixels.width
+      if (canvas.height !== pixels.height) canvas.height = pixels.height
       const context = canvas.getContext('2d')
       if (!context) return
-      context.scale(ratio, ratio)
+      context.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0)
+      context.clearRect(0, 0, width, height)
       let minX = Number.POSITIVE_INFINITY, maxX = Number.NEGATIVE_INFINITY
       let minY = Number.POSITIVE_INFINITY, maxY = Number.NEGATIVE_INFINITY
       for (const point of series) {
@@ -49,9 +52,10 @@ export function MetricChart({ series, label, color, xDomain, yDomain, reference,
         minY -= margin
         maxY += margin
       }
-      context.font = Math.max(10,parseFloat(getComputedStyle(document.documentElement).fontSize)*.76)+'px monospace'
+      const fontSize = Math.max(12, Math.round(parseFloat(getComputedStyle(document.documentElement).fontSize) * .85))
+      context.font = fontSize + 'px monospace'
       const axes = chartAxes(width, minY, maxY, text => context.measureText(text).width)
-      const graph = { left: axes.left, right: axes.right, top: 11, bottom: height - 22 }
+      const graph = { left: axes.left, right: axes.right, top: fontSize / 2 + 5, bottom: height - fontSize * 1.5 - 6 }
       plot.current = { left: graph.left, right: graph.right, minX, maxX }
       const theme = getComputedStyle(canvas)
       const accent = color ?? theme.getPropertyValue('--accent').trim()
@@ -70,9 +74,9 @@ export function MetricChart({ series, label, color, xDomain, yDomain, reference,
         context.fillText(text, axes.labelX, py(value), axes.labelWidth)
       }
       context.textAlign = 'left'
-      context.fillText(minX.toLocaleString('zh-CN', { maximumFractionDigits: 1 }), graph.left, height - 8, axes.xLabelWidth)
+      context.fillText(minX.toLocaleString('zh-CN', { maximumFractionDigits: 1 }), graph.left, height - fontSize / 2 - 3, axes.xLabelWidth)
       context.textAlign = 'right'
-      context.fillText(maxX.toLocaleString('zh-CN', { maximumFractionDigits: 1 }), graph.right, height - 8, axes.xLabelWidth)
+      context.fillText(maxX.toLocaleString('zh-CN', { maximumFractionDigits: 1 }), graph.right, height - fontSize / 2 - 3, axes.xLabelWidth)
       if (reference !== undefined) {
         context.save()
         context.strokeStyle = '#94620a'
@@ -101,7 +105,9 @@ export function MetricChart({ series, label, color, xDomain, yDomain, reference,
       context.globalAlpha = 1
       context.strokeStyle = accent
       context.fillStyle = accent
-      context.lineWidth = 2
+      context.lineWidth = 1.75
+      context.lineJoin = 'round'
+      context.lineCap = 'round'
       if (!dots) {
         let segment: string | null = null
         for (const point of series) {
@@ -128,7 +134,20 @@ export function MetricChart({ series, label, color, xDomain, yDomain, reference,
     observer.observe(canvas)
     paint()
     const unsubscribe = subscribeDisplay(paint)
-    return () => { unsubscribe(); observer.disconnect() }
+    // Changing monitors may change DPR without changing the logical size.
+    let resolution = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`)
+    function onResolutionChange() {
+      resolution.removeEventListener('change', onResolutionChange)
+      resolution = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`)
+      resolution.addEventListener('change', onResolutionChange)
+      paint()
+    }
+    resolution.addEventListener('change', onResolutionChange)
+    return () => {
+      resolution.removeEventListener('change', onResolutionChange)
+      unsubscribe()
+      observer.disconnect()
+    }
   }, [series, color, xDomain, yDomain, reference, dots, markers])
 
   const currentCourse = hover && markers.filter(mark => mark.x <= hover.x && mark.label.includes('阶段')).at(-1)
