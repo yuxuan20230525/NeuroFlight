@@ -3,9 +3,21 @@ import test from 'node:test'
 import { normalizePreferences } from '../src/preferences.ts'
 import { scheduleEntry } from '../src/welcomeTiming.ts'
 
-test('原有配置默认自动进入，可单独保存手动进入设置', () => {
-  assert.equal(normalizePreferences({ nickname: 'QA' }).autoEnter, true)
-  assert.equal(normalizePreferences({ nickname: 'QA', autoEnter: false }).autoEnter, false)
+test('首次启动及旧版写入的自动进入偏好均默认等待用户确认', () => {
+  for (const saved of [null, {}, { autoEnter: true }, { autoEnter: false }]) {
+    const prefs = normalizePreferences({ nickname: 'QA', ...saved })
+    assert.equal(prefs.welcome, true)
+    assert.equal(prefs.autoEnterOptIn, false)
+    assert.equal('autoEnter' in prefs, false)
+  }
+  assert.equal(normalizePreferences(null).autoEnterOptIn, false)
+  assert.equal(normalizePreferences({ welcome: false }).welcome, false)
+})
+
+test('只有显式开启自动进入后才保存此偏好，关闭后恢复手动进入', () => {
+  const enabled = normalizePreferences({ nickname: 'QA', autoEnterOptIn: true })
+  assert.equal(normalizePreferences(JSON.parse(JSON.stringify(enabled))).autoEnterOptIn, true)
+  assert.equal(normalizePreferences({ ...enabled, autoEnterOptIn: false }).autoEnterOptIn, false)
 })
 
 function launch(t) {
@@ -20,7 +32,7 @@ function launch(t) {
   return { win, doc, cancel, count: () => entries, advance: ms => { now += ms } }
 }
 
-test('问候按时自动结束，手动跳过后不再次触发', t => {
+test('开启自动进入后问候按时结束，手动跳过后不再次触发', t => {
   const first = launch(t)
   t.mock.timers.tick(1500)
   assert.equal(first.count(), 0)

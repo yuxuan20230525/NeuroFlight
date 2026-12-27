@@ -37,7 +37,8 @@ export const numberFields = {
 }
 
 const flags = {
-  welcome: true, autoEnter: true, particles: true, compact: false, oldestFirst: false, rememberWindow: true, autostart: false,
+  // v1.1.2 persisted autoEnter=true even without user input. Only an explicit opt-in starts a timer.
+  welcome: true, autoEnterOptIn: false, particles: true, compact: false, oldestFirst: false, rememberWindow: true, autostart: false,
   notifyCompleted: true, notifyPaused: true, notifyFailed: true, notifyStorage: true,
   worldAxes: true, bodyAxes: true, guidance: true, autoUpdate: true,
 }

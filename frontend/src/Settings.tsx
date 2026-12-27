@@ -114,8 +114,8 @@ export function Settings({ info, save }: Props) {
     ['通用', [
       ['本机昵称', '用于启动时的问候。', <input type="text" aria-label={t('本机昵称')} value={draft.nickname} maxLength={32} onChange={e => change('nickname',e.target.value)}/>],
       select('language', '界面语言', '仅切换界面文字，实验数据和源代码保持原文。', {'zh-CN':'简体中文',en:'English',system:'跟随系统'}),
-      toggle('welcome','启动问候','启动时显示本机昵称，可点击或按回车进入。'),
-      ...(draft.welcome ? [toggle('autoEnter','自动进入工作台','显示问候约两秒后自动进入。关闭后等待手动进入。')] : []),
+      toggle('welcome','启动问候','启动时显示本机昵称，点击「进入工作台」或按回车继续。'),
+      ...(draft.welcome ? [toggle('autoEnterOptIn','自动进入工作台','默认等待手动进入。开启后，问候显示约两秒就会自动关闭。')] : []),
       toggle('particles','粒子光效','欢迎页和各工作页面的蓝色粒子持续移动并响应鼠标。低功耗或减少动态效果时关闭。'),
       select('startup', '启动页面', '打开软件时优先显示的页面。', { ...destinations, last: '上次访问的页面' }),
       toggle('compact', '收起侧栏', '仅显示工作台导航图标。'),
