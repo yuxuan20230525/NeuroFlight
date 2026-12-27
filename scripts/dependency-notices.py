@@ -22,9 +22,13 @@ for package in packages:
         for file in folder.iterdir():
             if file.name.upper().startswith(("LICENSE", "COPYING", "NOTICE")) and file.is_file():
                 (output / (name + "-" + file.name)).write_bytes(file.read_bytes())
-for module in ("react", "react-dom", "three", "scheduler"):
-    source = root / "frontend/node_modules" / module
+# Include the complete production package tree, including lazy editor chunks.
+for path, lock in json.loads((root / "frontend/package-lock.json").read_text())["packages"].items():
+    if not path or lock.get("dev"):
+        continue
+    module = path.removeprefix("node_modules/")
+    source = root / "frontend" / path
     metadata = json.loads((source / "package.json").read_text())
     lines.append(module + " " + metadata["version"] + " " + metadata["license"])
-    (output / (module + "-LICENSE")).write_bytes((source / "LICENSE").read_bytes())
+    (output / (module.replace("/", "-") + "-LICENSE")).write_bytes((source / "LICENSE").read_bytes())
 (output / "dependencies.txt").write_text("\n".join(sorted(lines)) + "\n")

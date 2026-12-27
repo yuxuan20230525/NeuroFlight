@@ -1,6 +1,8 @@
 """Registry v6 administration, migration and run data boundaries."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from threading import Barrier
 from hashlib import sha256
 import os
 import sqlite3
@@ -24,6 +26,31 @@ def register(registry, run_id, *, complete=True, **lineage):
     if complete:
         registry.finish(run_id, 1, "completed", 256)
     return config
+
+
+def test_first_launch_initializes_registry_once(tmp_path, monkeypatch):
+    # Different home panels and the desktop monitor open independent connections.
+    started = Barrier(8, timeout=10)
+    calls = []
+    install = registry_schema._install
+
+    def counted_install(db, schema):
+        calls.append(True)
+        install(db, schema)
+
+    def open_registry(_):
+        started.wait()
+        registry = store.Registry(tmp_path)
+        with registry.connect() as connection:
+            return (connection.execute("PRAGMA user_version").fetchone()[0],
+                    connection.execute("PRAGMA journal_mode").fetchone()[0])
+
+    monkeypatch.setattr(registry_schema, "_install", counted_install)
+    with ThreadPoolExecutor(max_workers=started.parties) as pool:
+        result = list(pool.map(open_registry, range(started.parties)))
+    assert result == [(registry_schema.SCHEMA_VERSION, "wal")] * started.parties
+    assert calls == [True]
+    assert not list(tmp_path.glob("*.backup.sqlite3"))
 
 
 def test_v5_online_backup_and_additive_migration(tmp_path, monkeypatch):

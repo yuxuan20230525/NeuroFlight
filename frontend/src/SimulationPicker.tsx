@@ -1,3 +1,4 @@
+import { t, tr } from './i18n.ts'
 import { errorText, useApi } from './api.ts'
 import { courseStages, type CourseStage } from './trainingTaskV2.ts'
 import { previewRoute, routeName, shapeNames, type RouteDefaults, type Shape } from './trajectory.ts'
@@ -64,12 +65,12 @@ export function SimulationPicker({ policy, models, busy, stopped, finished, curr
     change({ ...options, stage: next, preset: compatible ? options.preset : undefined })
   }
 
-  return <section className="sim-picker" aria-label="轨迹跟踪设置">
+  return <section className="sim-picker" aria-label={t("轨迹跟踪设置")}>
     <div className="sim-inputs">
       <div className="model-list">
-        <div><label htmlFor="sim-model">训练模型</label>
-          <button type="button" onClick={toggleSort} title="按训练创建时间切换排序">
-            {oldestFirst ? '最早在前 ↑' : '最新在前 ↓'}
+        <div><label htmlFor="sim-model">{t("训练模型")}</label>
+          <button type="button" onClick={toggleSort} title={t("按训练创建时间切换排序")}>
+            {tr(oldestFirst ? '最早在前 ↑' : '最新在前 ↓')}
           </button>
         </div>
         <select id="sim-model" title={model && modelLabel(model)} disabled={busy || !models.length} value={policy.run_id}
@@ -77,31 +78,31 @@ export function SimulationPicker({ policy, models, busy, stopped, finished, curr
             const next = models.find(m => m.run_id === e.target.value)
             if (next) change(modelOptions(next, stage, policy))
           }}>
-          {!model && <option value={policy.run_id}>{models.length ? policy.run_id : '正在读取模型…'}</option>}
-          {models.map(m => <option key={m.run_id} value={m.run_id}>{modelLabel(m)}</option>)}
+          {!model && <option value={policy.run_id}>{tr(models.length ? policy.run_id : '正在读取模型…')}</option>}
+          {models.map(m => <option key={m.run_id} value={m.run_id}>{tr(modelLabel(m))}</option>)}
         </select>
       </div>
-      <label>检查点
+      <label>{t("检查点")}
         <select disabled={busy || !model} value={updated ? 'loaded' : selection}
           onChange={e => change({ ...options, reuse_model: false, selection: e.target.value as 'latest' | 'best' })}>
-          {updated && <option value="loaded" disabled>已加载 · {steps(policy.step)}</option>}
-          <option value="best" disabled={!best}>评估最佳{best ? ' · ' + steps(best.step) : ' · 暂无完整评估'}</option>
-          {model?.latest && <option value="latest">最新有效 · {steps(model.latest.step)}</option>}
+          {updated && <option value="loaded" disabled>{t("已加载 ·")} {steps(policy.step)}</option>}
+          <option value="best" disabled={!best}>{t("评估最佳")}{tr(best ? ' · ' + steps(best.step) : ' · 暂无完整评估')}</option>
+          {model?.latest && <option value="latest">{t("最新有效 ·")} {steps(model.latest.step)}</option>}
         </select>
       </label>
-      <label>预览航线
+      <label>{t("预览航线")}
         <select value={key ?? ''} disabled={busy || !model || (legacy && !defaults.value)}
           onChange={e => chooseRoute(e.target.value)}>
           {unified ? <>
-            <option value="default">原航线 · 三维随机换向</option>
-            {presets.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
-          </> : active?.motion && leg ? <option value={leg.shape}>{routeName(leg.shape)}</option>
+            <option value="default">{t("原航线 · 三维随机换向")}</option>
+            {presets.map(p => <option key={p.id} value={p.id}>{tr(p.label)}</option>)}
+          </> : active?.motion && leg ? <option value={leg.shape}>{tr(routeName(leg.shape))}</option>
             : (defaults.value?.shapes ?? Object.keys(shapeNames) as Shape[]).map(s =>
-              <option key={s} value={s}>{routeName(s)}</option>)}
-          {hover && <optgroup label="悬停基线"><option value="baseline">最佳模型 · 定点悬停 {modelNumber(hover)}</option></optgroup>}
+              <option key={s} value={s}>{tr(routeName(s))}</option>)}
+          {hover && <optgroup label={t("悬停基线")}><option value="baseline">{t("最佳模型 · 定点悬停")} {modelNumber(hover)}</option></optgroup>}
         </select>
       </label>
-      <label>课程阶段
+      <label>{t("课程阶段")}
         <select value={stage} disabled={busy || !model} onChange={e => chooseStage(e.target.value as CourseStage)}>
           {courseStages.map(s => <option key={s}>{s}</option>)}
         </select>
@@ -109,9 +110,9 @@ export function SimulationPicker({ policy, models, busy, stopped, finished, curr
     </div>
     <div className="sim-settings">
       <div className="sim-hint">
-        {model && <strong>{modelNumber(model)} · {model.dimensions} 维</strong>}
-        {preset?.description ?? (unified ? '三维随机换向，使用本阶段最高档。' :
-          !active ? '定点悬停基线，可切换到历史航线。' : leg && routeName(leg.shape))}
+        {model && <strong>{modelNumber(model)} · {model.task_version && model.task_version + ' · '}{model.dimensions} {t("维")}</strong>}
+        {tr(preset?.description ?? (unified ? '三维随机换向，使用本阶段最高档。' :
+          !active ? '定点悬停基线，可切换到历史航线。' : leg && routeName(leg.shape)))}
       </div>
       <form className="freeze-test" onSubmit={e => {
         e.preventDefault()
@@ -120,15 +121,15 @@ export function SimulationPicker({ policy, models, busy, stopped, finished, curr
         catch (error) { onError(errorText(error)) }
       }}>
         {frozen ? <>
-          <strong>已冻结 · 种子 {policy.fixed_seed}</strong>
+          <strong>{t("已冻结 · 种子")} {policy.fixed_seed}</strong>
           <button type="button" className="action-button" disabled={busy}
-            onClick={() => change({ ...options, seed: undefined })}>解除冻结</button>
+            onClick={() => change({ ...options, seed: undefined })}>{t("解除冻结")}</button>
         </> : <>
-          <label>测试种子<input name="test_seed" type="number" min="0" max="4294967295" step="1"
-            placeholder={currentSeed != null ? String(currentSeed) : '输入种子'} disabled={busy}
-            aria-label="测试种子" title="留空使用画面中的回合种子" /></label>
+          <label>{t("测试种子")}<input name="test_seed" type="number" min="0" max="4294967295" step="1"
+            placeholder={tr(currentSeed != null ? String(currentSeed) : '输入种子')} disabled={busy}
+            aria-label={t("测试种子")} title={t("留空使用画面中的回合种子")} /></label>
           <button type="submit" className="action-button" disabled={busy || !model}
-            title="锁定当前模型和种子，从头运行一次并保留终帧">冻结测试</button>
+            title={t("锁定当前模型和种子，从头运行一次并保留终帧")}>{t("冻结测试")}</button>
         </>}
       </form>
     </div>
@@ -136,36 +137,36 @@ export function SimulationPicker({ policy, models, busy, stopped, finished, curr
       {legacy && guidance && <label className="guidance-toggle"><input type="checkbox" name="preview_guidance"
         checked={guidance.enabled} disabled={busy}
         onChange={e => applyLegacy(leg.shape, leg.segment_steps, undefined, e.target.checked)} />
-        速度补偿</label>}
+        {t("速度补偿")}</label>}
       <form className="route-timing" onSubmit={e => {
         e.preventDefault()
         const form = new FormData(e.currentTarget)
         applyLegacy(leg.shape, Number(form.get('preview_steps')), form.has('preview_height') ? Number(form.get('preview_height')) : undefined)
       }}>
-        {leg.shape === 'weave-v1' && <label>高度振幅（m）<input name="preview_height"
+        {leg.shape === 'weave-v1' && <label>{t("高度振幅（m）")}<input name="preview_height"
           type="number" required min={0} step="any" defaultValue={leg.height_amplitude_m} disabled={busy} /></label>}
-        <label>每段步数<input name="preview_steps" type="number" required min={active.motion ? 10 : 4} step={1}
+        <label>{t("每段步数")}<input name="preview_steps" type="number" required min={active.motion ? 10 : 4} step={1}
           defaultValue={leg.segment_steps} disabled={busy} /></label>
-        <button type="submit" className="action-button" disabled={busy}>应用预览</button>
+        <button type="submit" className="action-button" disabled={busy}>{t("应用预览")}</button>
         <button type="button" className="action-button" disabled={busy}
-          onClick={() => change({ ...options, route: undefined })}>恢复原航线</button>
+          onClick={() => change({ ...options, route: undefined })}>{t("恢复原航线")}</button>
       </form>
-      <span>仅改预览{active.motion && ' · 各阶段同步调整时长'}
-        {guidance?.enabled && <b> · 前向 {guidance.forward_s} s · 侧向 {guidance.lateral_s} s · 偏移 ≤ {guidance.max_offset_m} m</b>}</span>
+      <span>{t("仅改预览")}{tr(active.motion && ' · 各阶段同步调整时长')}
+        {guidance?.enabled && <b> {t("· 前向")} {guidance.forward_s} {t("s · 侧向")} {guidance.lateral_s} {t("s · 偏移 ≤")} {guidance.max_offset_m} m</b>}</span>
     </div>}
     <div className="sim-evidence">
       {selection === 'best' && best && !updated ? <>
-        <span>本实验独立评估</span>
+        <span>{t("本实验独立评估")}</span>
         {courseStages.map(s => <b key={s}>{s} {best.stages[s].successes}/{best.stages[s].episodes}</b>)}
         <span className={best.screening_passed ? 'screen-pass' : 'screen-warn'}>
-          {best.screening_passed ? '通过筛选' : '相对最佳 · 未通过全部标准'}
+          {tr(best.screening_passed ? '通过筛选' : '相对最佳 · 未通过全部标准')}
         </span>
-      </> : <span>{selection === 'latest' ? '最新有效检查点' : '已加载的评估检查点'}
-        {model && !best && ' · 暂无完整的三阶段评估'}</span>}
+      </> : <span>{tr(selection === 'latest' ? '最新有效检查点' : '已加载的评估检查点')}
+        {tr(model && !best && ' · 暂无完整的三阶段评估')}</span>}
       {updated && !frozen && <button className="action-button" type="button" disabled={busy}
-        onClick={() => change({ ...options, reuse_model: false })}>加载新检查点</button>}
-      {frozen && <span>{finished ? '已保留终帧' : stopped ? '启动后按原样重跑' : '固定权重与初态，单回合结束后停留'}</span>}
-      {defaults.error && <span role="alert">{defaults.error}</span>}
+        onClick={() => change({ ...options, reuse_model: false })}>{t("加载新检查点")}</button>}
+      {frozen && <span>{tr(finished ? '已保留终帧' : stopped ? '启动后按原样重跑' : '固定权重与初态，单回合结束后停留')}</span>}
+      {defaults.error && <span role="alert">{tr(defaults.error)}</span>}
     </div>
   </section>
 }

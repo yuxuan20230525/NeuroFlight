@@ -1,4 +1,6 @@
+import { t, tr } from './i18n.ts'
 import { useEffect, useRef, useState } from 'react'
+import { subscribeDisplay } from './preferences.ts'
 import { chartAxes } from './chartAxes.ts'
 
 export type Point = { x: number; y: number; segment: string }
@@ -47,7 +49,7 @@ export function MetricChart({ series, label, color, xDomain, yDomain, reference,
         minY -= margin
         maxY += margin
       }
-      context.font = '10px monospace'
+      context.font = Math.max(10,parseFloat(getComputedStyle(document.documentElement).fontSize)*.76)+'px monospace'
       const axes = chartAxes(width, minY, maxY, text => context.measureText(text).width)
       const graph = { left: axes.left, right: axes.right, top: 11, bottom: height - 22 }
       plot.current = { left: graph.left, right: graph.right, minX, maxX }
@@ -125,26 +127,28 @@ export function MetricChart({ series, label, color, xDomain, yDomain, reference,
     const observer = new ResizeObserver(paint)
     observer.observe(canvas)
     paint()
-    return () => observer.disconnect()
+    const unsubscribe = subscribeDisplay(paint)
+    return () => { unsubscribe(); observer.disconnect() }
   }, [series, color, xDomain, yDomain, reference, dots, markers])
 
   const currentCourse = hover && markers.filter(mark => mark.x <= hover.x && mark.label.includes('阶段')).at(-1)
   return series.length > 0
     ? <div className="chart-plot">
-      <canvas className="metric-chart" ref={chart} role="img" aria-label={label}
+      <canvas className="metric-chart" ref={chart} role="img" aria-label={tr(label)}
         onPointerLeave={() => setHover(null)}
         onPointerMove={event => {
           if (!plot.current) return
           const { left, right, minX, maxX } = plot.current
-          const at = event.clientX - event.currentTarget.getBoundingClientRect().left
+          const bounds = event.currentTarget.getBoundingClientRect()
+          const at = (event.clientX - bounds.left) * event.currentTarget.clientWidth / bounds.width
           const x = minX + (maxX - minX) * (at - left) / (right - left)
           setHover(series.reduce((closest, point) => Math.abs(point.x - x) < Math.abs(closest.x - x) ? point : closest))
         }} />
       {hover && <output className="chart-hover">
         {hover.x.toLocaleString('zh-CN', {maximumFractionDigits: 1})}
-        {' · '}{hover.y.toLocaleString('zh-CN', {maximumFractionDigits: 4})} {unit}
+        {' · '}{hover.y.toLocaleString('zh-CN', {maximumFractionDigits: 4})} {tr(unit)}
         {currentCourse && ' · ' + currentCourse.label}
       </output>}
     </div>
-    : <div className="empty-chart">暂无{label}记录</div>
+    : <div className="empty-chart">{t("暂无")}{tr(label)}{t("记录")}</div>
 }

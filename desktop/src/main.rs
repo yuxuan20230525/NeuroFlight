@@ -1,5 +1,5 @@
 //! A small Linux shell. The desktop API is authenticated, loopback only, and
-//! never grants the webview a generic shell, file-system or Tauri IPC permission.
+//! uses a dedicated backend session for editor, terminal and training operations.
 use serde_json::{json, Value};
 use std::{
     fs::{self, File},
@@ -124,8 +124,20 @@ fn show(app: &tauri::AppHandle, origin: String, token: String) -> tauri::Result<
     } else {
         Value::Null
     };
-    let w = window["w"].as_f64().unwrap_or(1320.).clamp(840., 3840.);
-    let h = window["h"].as_f64().unwrap_or(840.).clamp(560., 2160.);
+    let (max_w, max_h) = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|monitor| {
+            let area = monitor
+                .work_area()
+                .size
+                .to_logical::<f64>(monitor.scale_factor());
+            (area.width.max(820.), area.height.max(540.))
+        })
+        .unwrap_or((3840., 2160.));
+    let w = window["w"].as_f64().unwrap_or(1320.).clamp(820., max_w);
+    let h = window["h"].as_f64().unwrap_or(840.).clamp(540., max_h);
     let main = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(address))
         .title("NeuroFlight")
         .inner_size(w, h)
@@ -136,13 +148,18 @@ fn show(app: &tauri::AppHandle, origin: String, token: String) -> tauri::Result<
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .on_download(|_, event| {
             if let DownloadEvent::Requested { destination, .. } = event {
+                let suggested = destination
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.starts_with('.') && !s.contains(['/', '\\', '\n']))
+                    .unwrap_or("NeuroFlight");
                 let Ok(out) = Command::new("zenity")
                     .args([
                         "--file-selection",
                         "--save",
                         "--confirm-overwrite",
-                        "--title=导出仿真配置",
-                        "--filename=NeuroFlight.yaml",
+                        "--title=NeuroFlight · 导出文件",
+                        &format!("--filename={suggested}"),
                     ])
                     .output()
                 else {
@@ -159,17 +176,41 @@ fn show(app: &tauri::AppHandle, origin: String, token: String) -> tauri::Result<
         .build()?;
     let view = main.clone();
     main.on_window_event(move |ev| {
-        if let WindowEvent::CloseRequested{api,..}=ev {
-            if json_file("preferences.json")["rememberWindow"]!=false {
-                if let (Ok(size),Ok(scale))=(view.inner_size(),view.scale_factor()) {
-                    let d=size.to_logical::<f64>(scale);
-                    let value=json!({"w":d.width,"h":d.height,"maximized":view.is_maximized().unwrap_or(false)});
-                    let _=fs::write(config().join("window.json"),value.to_string());
-                }
+        if let WindowEvent::CloseRequested { api, .. } = ev {
+            // On GTK, the window size can include decorations. Restore the actual
+            // webview viewport, or the window grows on every close and reopen.
+            let remember = json_file("preferences.json")["rememberWindow"] != false;
+            let maximized = view.is_maximized().unwrap_or(false);
+            let v = view.clone();
+            let script = r#"(!window.neuroFlightDirty?.() ||
+              confirm(document.documentElement.lang.startsWith('en')
+                ? 'Discard unsaved changes and quit?' : '有未保存的修改，确定退出吗？'))
+                ? [window.innerWidth, window.innerHeight] : false"#;
+            if view
+                .eval_with_callback(script, move |raw| {
+                    if raw == "false" {
+                        return;
+                    }
+                    if remember {
+                        if let Ok([width, height]) = serde_json::from_str::<[u32; 2]>(&raw) {
+                            let mut state = if maximized {
+                                json_file("window.json")
+                            } else {
+                                Value::Null
+                            };
+                            if !state.is_object() {
+                                state = json!({"w":width,"h":height});
+                            }
+                            state["maximized"] = json!(maximized);
+                            let _ = fs::write(config().join("window.json"), state.to_string());
+                        }
+                    }
+                    let _ = v.destroy();
+                })
+                .is_ok()
+            {
+                api.prevent_close();
             }
-            let v=view.clone();
-            if view.eval_with_callback("!window.neuroFlightDirty?.() || confirm('有未保存的修改，确定退出吗？')",
-                move |s|if s!="false" {let _=v.destroy();}).is_ok() {api.prevent_close()}
         }
     });
     if let Some(splash) = app.get_webview_window("loading") {
@@ -185,6 +226,16 @@ fn show(app: &tauri::AppHandle, origin: String, token: String) -> tauri::Result<
                 let _ = test.eval_with_callback(
                     r#"JSON.stringify({
                     page: !!document.querySelector('.workspace-side'),
+                    width:window.innerWidth, height:window.innerHeight,
+                    sidebarHeight:Math.round(document.querySelector('.workspace-side')?.getBoundingClientRect().height||0),
+                    sidebarMode:document.querySelector('.workspace-side')?.parentElement && getComputedStyle(document.querySelector('.workspace-side').parentElement).display,
+                    zoom:document.querySelector('.zoom-bar button:nth-child(2)')?.textContent,
+                    language:document.documentElement.lang,
+                    greeting:!!document.querySelector('dialog.welcome[open]'),
+                    sky:[...document.querySelectorAll('canvas.particle-sky')].map(c => {
+                      const r = c.getBoundingClientRect()
+                      return [Math.round(r.width), Math.round(r.height),getComputedStyle(c).pointerEvents]
+                    }),
                     settings: !!document.querySelector('.settings-link'),
                     server: !!document.querySelector('.workspace-indicator[data-active="true"]'),
                     webgl: !!document.createElement('canvas').getContext('webgl2')

@@ -33,7 +33,9 @@ def test_storage_independent_of_launch_path(storage, monkeypatch, tmp_path):
     assert not (tmp_path / "runs").exists()
 
 
-def test_missing_required_disk_is_not_a_new_database(storage, tmp_path):
+def test_missing_required_disk_is_not_a_new_database(storage, tmp_path, monkeypatch):
+    # Tests may run on the real mounted data disk. Simulate a missing mount explicitly.
+    monkeypatch.setattr(type(tmp_path), "is_mount", lambda self: False)
     disk = tmp_path / "unmounted"
     with pytest.raises(RuntimeError, match="挂载"):
         Storage(storage.config, storage.logs, disk, True).check()
@@ -74,12 +76,12 @@ def test_diagnostics_does_not_collect_models_or_config(storage):
 
 
 def test_update_check_and_rejection_of_invalid_signature():
-    with patch.object(updates, "fetch", return_value=b'{"tag_name":"v1.1.0"}'):
-        assert updates.latest()["update"] == "1.1.0"
+    with patch.object(updates, "fetch", return_value=b'{"tag_name":"v1.2.0"}'):
+        assert updates.latest()["update"] == "1.2.0"
     with patch.object(updates, "fetch", return_value=b'{"tag_name":"v0.99.0"}'):
         assert "update" not in updates.latest()
     with pytest.raises(ValueError, match="签名"):
-        updates.verified_manifest(b"{}", b"bad", "1.1.0")
+        updates.verified_manifest(b"{}", b"bad", "1.2.0")
     for text in ("1.2.3/shell", "1.02.3", "1.2.3-beta", "foo"):
         with pytest.raises(ValueError):
             updates.version(text)

@@ -1,6 +1,7 @@
 """Additive workbench schema updates with a verified pre-migration backup."""
 
 from contextlib import closing
+import fcntl
 from pathlib import Path
 import os
 import sqlite3
@@ -74,20 +75,29 @@ def _backup(db: sqlite3.Connection, path: Path, version: int) -> Path:
 
 def migrate(db: sqlite3.Connection, path: Path, legacy_schema: str) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version > SCHEMA_VERSION:
-        raise RuntimeError("实验数据库版本高于当前程序支持的版本。")
     if version == SCHEMA_VERSION:
         return
-    # Empty databases used by isolated jobs can be initialized while another data root is in use.
-    known_tables = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone()
-    if version == 0 and known_tables is None:
-        _install(db, legacy_schema)
-        return
-    with training_slot():
+    # First launch can concurrently open the same empty file from the home,
+    # monitor and preview services. Serialise only schema installation per
+    # data directory, including the WAL switch before BEGIN IMMEDIATE.
+    directory = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version < SCHEMA_VERSION:
+        if version == SCHEMA_VERSION:
+            return
+        if version > SCHEMA_VERSION:
+            raise RuntimeError("实验数据库版本高于当前程序支持的版本。")
+        known_tables = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone()
+        if version == 0 and known_tables is None:
+            # A fresh root can be created while a different root owns the training slot.
+            _install(db, legacy_schema)
+            return
+        with training_slot():
             _backup(db, path, version)
             _install(db, legacy_schema)
+    finally:
+        os.close(directory)
 
 
 def _install(db: sqlite3.Connection, legacy_schema: str) -> None:

@@ -1,3 +1,4 @@
+import { t, tr } from './i18n.ts'
 import { gateSummary, trackingKeys, trackingTerms, yawNames, type YawMode } from './trajectory.ts'
 import { missionNames, flightWeights, referenceInputs, referenceTransferFacts, transferFacts, unifiedFlightTitle,
   type FlightSettings, type Mission } from './flightTask.ts'
@@ -72,7 +73,7 @@ function vector(value?: number[], digits = 4): string {
 
 function Facts({ rows, compact = false }: { rows: [string, string][]; compact?: boolean }) {
   return <dl className={`run-facts ${compact ? 'mission-facts' : ''}`}>
-    {rows.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+    {rows.map(([label, value]) => <div key={label}><dt>{tr(label)}</dt><dd>{value}</dd></div>)}
   </dl>
 }
 
@@ -80,7 +81,7 @@ export function EpisodeFacts({ sample, heading, controlHz }: { sample: EpisodeSa
   const metrics = sample.completed ? sample.metrics : null
   const tracking = trackingPrecision(metrics?.tracking_gate_results)
   return <div className="episode-facts">
-    {heading && <h3>{heading}</h3>}
+    {heading && <h3>{tr(heading)}</h3>}
     <Facts compact rows={[
       ['回合', `第 ${sample.episode_index?.toLocaleString('zh-CN') ?? fallback} 回合 · 起始 ${sample.start_step.toLocaleString('zh-CN')} 步`],
       ...(sample.task_kind ? [
@@ -153,7 +154,7 @@ export function EpisodeFacts({ sample, heading, controlHz }: { sample: EpisodeSa
       ] satisfies [string, string][] : []),
     ]} />
     {metrics?.reward_costs && <details className="training-advanced">
-      <summary>逐步加权代价累计</summary>
+      <summary>{t("逐步加权代价累计")}</summary>
       <Facts compact rows={Object.entries(sample.task_kind ? Object.fromEntries(Object.entries(flightWeights).filter(([k]) => k !== 'pace')) : { ...episodeCostLabels, ...(metrics.reward_costs?.precision_position != null ? {
         precision_position: '近目标位置', precision_linear_velocity: '低速保持', precision_tilt: '倾角精度',
         precision_yaw: '航向精度', precision_angular_velocity: '角速度精度',
@@ -161,7 +162,7 @@ export function EpisodeFacts({ sample, heading, controlHz }: { sample: EpisodeSa
         [label, scoreValue(metrics.reward_costs?.[key], '')])} />
     </details>}
     {sample.completed && <details className="training-advanced">
-      <summary>采样与指标数据</summary>
+      <summary>{t("采样与指标数据")}</summary>
       <pre className="run-json">{JSON.stringify({ ...sample, control_hz: controlHz }, null, 2)}</pre>
     </details>}
   </div>
@@ -179,7 +180,7 @@ function courseRanges(position: Record<string, unknown>, speed: Record<string, u
     const ranges = object(stages[index])
     const velocity = object(speedStages[index])
     return <details key={name} className="training-advanced goal-stage">
-      <summary>阶段 {v2 ? name : index + 1} 的取值范围</summary>
+      <summary>{t("阶段")} {v2 ? name : index + 1} {t("的取值范围")}</summary>
       <Facts compact rows={[
         ...Object.entries(stageRanges).filter(([key]) => !v2 || key !== 'initial_linear_velocity_range_m_s').map(
           ([key, label]): [string, string] => [label, display(ranges[key])]),
@@ -211,7 +212,7 @@ function FrozenCourse({ v2, position, scoring, recent }: {
   const combined = Boolean(!flight && scoring && precision.cost_caps && precision.half_cost_multiples)
   return <>
     <section className="run-subsection">
-      <h3>课程与取值范围</h3>
+      <h3>{t("课程与取值范围")}</h3>
       <Facts compact rows={[
         ['课程类型', flight ? '统一 Actor · 五类任务与分档速度' : unified ? '统一课程 · 位置、航向与初始速度' : v2 ? '历史课程 · 位置、航向与初始速度独立' : '位置课程'],
         ...(precision.version ? [
@@ -235,7 +236,7 @@ function FrozenCourse({ v2, position, scoring, recent }: {
       {courseRanges(position, speed, Boolean(v2), object(precision.yaw_levels_deg), Boolean(object(v2Task.trajectory).motion))}
     </section>
     {v2 && <section className="run-subsection">
-      <h3>{combined ? '成功判定与精度代价' : '回合成功判定'}</h3>
+      <h3>{tr(combined ? '成功判定与精度代价' : '回合成功判定')}</h3>
       <Facts compact rows={[
         [flight ? '按航线动态计算时限，最多' : '必须正常完成', withUnit(v2Task.max_episode_steps, '步')],
         ...Object.entries(successFields).filter(([key]) => !combined || key === 'hold_s').map(([key, { label, unit }]): [string, string] => [label, withUnit(success[key], unit)]),
@@ -243,11 +244,11 @@ function FrozenCourse({ v2, position, scoring, recent }: {
       {combined && <PrecisionSnapshot profile={precision as Precision} success={success as SuccessV2} recent={recent} />}
     </section>}
     {!unified && <section className="run-subsection">
-      <h3>{v2 ? '历史位置课程到达条件' : '目标到达条件'}</h3>
+      <h3>{tr(v2 ? '历史位置课程到达条件' : '目标到达条件')}</h3>
       <Facts compact rows={Object.entries(arrivalFields).map(([key, label]) => [label, display(arrival[key])])} />
     </section>}
     <section className="run-subsection">
-      <h3>{flight || scoring ? '奖励与评分' : '奖励设置'}</h3>
+      <h3>{tr(flight || scoring ? '奖励与评分' : '奖励设置')}</h3>
       {flight ? <Facts compact rows={[
         ['版本', flight.version],
         ['任务成功率下限 / 最少回合', display(flight.task_success_floor)+' / '+display(flight.task_min_samples)],
@@ -380,7 +381,7 @@ function ConfigurationFacts({ data, sha256, metadata, recent, inherited }: {
       ...(algorithmFields[algo] ?? []).map((key): [string, string] => [parameterLabels[key], display(settings[key])]),
     ]} />
     <section className="run-subsection">
-      <h3>机型与场景</h3>
+      <h3>{t("机型与场景")}</h3>
       <Facts compact rows={[
         ['机型', display(vehicle.name ?? vehicle.id)],
         ['机型修订', revisionLabel(revisions.vehicle)],
@@ -399,7 +400,7 @@ function ConfigurationFacts({ data, sha256, metadata, recent, inherited }: {
     </section>
     {task && <FrozenCourse recent={recent} v2={v2} position={position} scoring={rewardSummaryFrom(data.reward_scoring)} />}
     <section className="run-subsection">
-      <h3>配置与契约版本</h3>
+      <h3>{t("配置与契约版本")}</h3>
       <Facts compact rows={[
         ['配置 SHA-256', display(sha256)],
         ['配置格式版本', display(data.format_version)],
@@ -411,7 +412,7 @@ function ConfigurationFacts({ data, sha256, metadata, recent, inherited }: {
         ['成功判定版本', display(contract.success_criteria_version)],
       ]} />
     </section>
-    <details className="training-advanced"><summary>原始配置 JSON</summary><pre className="run-json">{JSON.stringify(data, null, 2)}</pre></details>
+    <details className="training-advanced"><summary>{t("原始配置 JSON")}</summary><pre className="run-json">{JSON.stringify(data, null, 2)}</pre></details>
   </>
 }
 
@@ -422,12 +423,12 @@ export function useFrozenConfiguration(id: string | null) {
 export function FrozenConfiguration({ snapshot, recent, inherited }: { inherited: boolean; recent: RecentRewards; snapshot: ReturnType<typeof useFrozenConfiguration> }) {
   const data = snapshot.value?.configuration
 
-  return <section aria-label="创建时配置">
+  return <section aria-label={t("创建时配置")}>
     {snapshot.error ? <p className="form-feedback error" role="alert">
-      {snapshot.error}<button className="run-link continuation-jump" type="button" onClick={snapshot.reload}>重试</button>
-    </p> : snapshot.value?.history_available === false ? <p className="section-empty">历史配置不可用。</p> :
+      {tr(snapshot.error)}<button className="run-link continuation-jump" type="button" onClick={snapshot.reload}>{t("重试")}</button>
+    </p> : snapshot.value?.history_available === false ? <p className="section-empty">{t("历史配置不可用。")}</p> :
       data && snapshot.value ? <ConfigurationFacts inherited={inherited} recent={recent} data={data} sha256={snapshot.value.sha256} metadata={snapshot.value.creation_metadata} /> :
-      <p className="section-empty">正在读取创建时配置…</p>}
+      <p className="section-empty">{t("正在读取创建时配置…")}</p>}
   </section>
 }
 
@@ -441,19 +442,19 @@ export function EpisodeHistory({ id }: { id: string }) {
   const page = useApi<EpisodeList>(open ? url : null, cursor == null ? 2500 : undefined)
 
   return <details className="training-advanced organization-settings" onToggle={(event) => setOpen(event.currentTarget.open)}>
-    <summary>历史回合采样</summary>
-    {page.error ? <p className="form-feedback error" role="alert">{page.error}</p> : page.value ?
+    <summary>{t("历史回合采样")}</summary>
+    {page.error ? <p className="form-feedback error" role="alert">{tr(page.error)}</p> : page.value ?
       page.value.episodes.length ? <>
         <div className="episode-list">{page.value.episodes.map((sample) =>
           <EpisodeFacts key={`${sample.attempt_id ?? 0}-${sample.episode_index}`} sample={sample} />)}</div>
         <div className="job-actions">
-          <button className="action-button" type="button" disabled={!cursors.length} onClick={() => setCursors(cursors.slice(0, -1))}>上一页</button>
+          <button className="action-button" type="button" disabled={!cursors.length} onClick={() => setCursors(cursors.slice(0, -1))}>{t("上一页")}</button>
           <button className="action-button" type="button" disabled={page.value.next_cursor == null} onClick={() => {
             const next = page.value?.next_cursor
             if (next != null) setCursors([...cursors, next])
-          }}>下一页</button>
+          }}>{t("下一页")}</button>
         </div>
-      </> : <p className="section-empty">暂无回合采样记录。</p> :
-      <p className="section-empty">正在读取回合记录…</p>}
+      </> : <p className="section-empty">{t("暂无回合采样记录。")}</p> :
+      <p className="section-empty">{t("正在读取回合记录…")}</p>}
   </details>
 }

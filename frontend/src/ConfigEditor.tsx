@@ -1,3 +1,4 @@
+import { t, tr } from './i18n.ts'
 import { useState } from 'react'
 import { errorText, get, post, postText } from './api.ts'
 import type {
@@ -26,7 +27,7 @@ function Numeric({ value, onChange, step = 'any' }: { value: number; onChange: (
 
 function Vector({ labels, value, onChange }: { labels: string[]; value: Vec3; onChange: (value: Vec3) => void }) {
   return <div className="vector-fields">{labels.map((label, index) => (
-    <label key={label}>{label}<Numeric value={value[index]} onChange={(entry) => {
+    <label key={label}>{tr(label)}<Numeric value={value[index]} onChange={(entry) => {
       const updated: Vec3 = [...value]
       updated[index] = entry
       onChange(updated)
@@ -47,22 +48,22 @@ function VehicleFields({ value, change }: { value: VehicleConfig; change: (value
   }
   return (
     <div className="typed-form config-fields">
-      <label>机型名称<input type="text" value={value.name} onChange={(event) => edit({ name: event.target.value })} /></label>
-      <label>来源<input type="text" value={value.source} onChange={(event) => change({ ...value, source: event.target.value })} /></label>
-      <label>整机质量（kg）<Numeric value={value.mass_kg} onChange={(mass_kg) => edit({ mass_kg })} /></label>
-      <fieldset><legend>重心坐标（m）</legend><Vector labels={['X', 'Y', 'Z']} value={value.center_of_mass_m} onChange={(center_of_mass_m) => edit({ center_of_mass_m })} /></fieldset>
+      <label>{t("机型名称")}<input type="text" value={value.name} onChange={(event) => edit({ name: event.target.value })} /></label>
+      <label>{t("来源")}<input type="text" value={value.source} onChange={(event) => change({ ...value, source: event.target.value })} /></label>
+      <label>{t("整机质量（kg）")}<Numeric value={value.mass_kg} onChange={(mass_kg) => edit({ mass_kg })} /></label>
+      <fieldset><legend>{t("重心坐标（m）")}</legend><Vector labels={['X', 'Y', 'Z']} value={value.center_of_mass_m} onChange={(center_of_mass_m) => edit({ center_of_mass_m })} /></fieldset>
       <details className="training-advanced">
-        <summary>旋翼参数</summary>
-        <label>旋翼编号<select value={rotor} onChange={(event) => setRotor(Number(event.target.value))}>
-          {value.rotors.map((item, index) => <option key={index} value={index}>{index} · {item.name}</option>)}
+        <summary>{t("旋翼参数")}</summary>
+        <label>{t("旋翼编号")}<select value={rotor} onChange={(event) => setRotor(Number(event.target.value))}>
+          {value.rotors.map((item, index) => <option key={index} value={index}>{index} · {tr(item.name)}</option>)}
         </select></label>
         <div className="form-columns">
-          <label>转速上限（rad/s）<Numeric value={selected.max_speed_rad_s} onChange={(max_speed_rad_s) => updateRotor({ max_speed_rad_s })} /></label>
-          <label>旋转方向<select value={selected.spin} onChange={(event) => updateRotor({ spin: event.target.value as RotorConfig['spin'] })}><option value="cw">顺时针</option><option value="ccw">逆时针</option></select></label>
-          <label>加速时间（s）<Numeric value={selected.time_constant_up_s} onChange={(time_constant_up_s) => updateRotor({ time_constant_up_s })} /></label>
-          <label>减速时间（s）<Numeric value={selected.time_constant_down_s} onChange={(time_constant_down_s) => updateRotor({ time_constant_down_s })} /></label>
+          <label>{t("转速上限（rad/s）")}<Numeric value={selected.max_speed_rad_s} onChange={(max_speed_rad_s) => updateRotor({ max_speed_rad_s })} /></label>
+          <label>{t("旋转方向")}<select value={selected.spin} onChange={(event) => updateRotor({ spin: event.target.value as RotorConfig['spin'] })}><option value="cw">{t("顺时针")}</option><option value="ccw">{t("逆时针")}</option></select></label>
+          <label>{t("加速时间（s）")}<Numeric value={selected.time_constant_up_s} onChange={(time_constant_up_s) => updateRotor({ time_constant_up_s })} /></label>
+          <label>{t("减速时间（s）")}<Numeric value={selected.time_constant_down_s} onChange={(time_constant_down_s) => updateRotor({ time_constant_down_s })} /></label>
         </div>
-        <fieldset><legend>安装坐标（m）</legend><Vector labels={['X', 'Y', 'Z']} value={selected.position_m} onChange={(position_m) => updateRotor({ position_m })} /></fieldset>
+        <fieldset><legend>{t("安装坐标（m）")}</legend><Vector labels={['X', 'Y', 'Z']} value={selected.position_m} onChange={(position_m) => updateRotor({ position_m })} /></fieldset>
       </details>
     </div>
   )
@@ -74,11 +75,11 @@ function SceneFields({ value, change }: { value: SceneConfig; change: (value: Sc
   }
   return (
     <div className="typed-form config-fields">
-      <label>场景名称<input type="text" value={value.name} onChange={(event) => edit({ name: event.target.value })} /></label>
-      <label>来源<input type="text" value={value.source} onChange={(event) => change({ ...value, source: event.target.value })} /></label>
-      <label>重力（m/s²）<Numeric value={value.gravity_m_s2} onChange={(gravity_m_s2) => edit({ gravity_m_s2 })} /></label>
-      <fieldset><legend>初始位置（m）</legend><Vector labels={['X', 'Y', 'Z']} value={value.initial_position_m} onChange={(initial_position_m) => edit({ initial_position_m })} /></fieldset>
-      <fieldset><legend>初始姿态（rad）</legend><Vector labels={['横滚', '俯仰', '偏航']} value={value.initial_rpy_rad} onChange={(initial_rpy_rad) => edit({ initial_rpy_rad })} /></fieldset>
+      <label>{t("场景名称")}<input type="text" value={value.name} onChange={(event) => edit({ name: event.target.value })} /></label>
+      <label>{t("来源")}<input type="text" value={value.source} onChange={(event) => change({ ...value, source: event.target.value })} /></label>
+      <label>{t("重力（m/s²）")}<Numeric value={value.gravity_m_s2} onChange={(gravity_m_s2) => edit({ gravity_m_s2 })} /></label>
+      <fieldset><legend>{t("初始位置（m）")}</legend><Vector labels={['X', 'Y', 'Z']} value={value.initial_position_m} onChange={(initial_position_m) => edit({ initial_position_m })} /></fieldset>
+      <fieldset><legend>{t("初始姿态（rad）")}</legend><Vector labels={['横滚', '俯仰', '偏航']} value={value.initial_rpy_rad} onChange={(initial_rpy_rad) => edit({ initial_rpy_rad })} /></fieldset>
     </div>
   )
 }
@@ -208,43 +209,43 @@ export function ConfigEditor(props: ConfigEditorProps) {
   }
 
   return (
-    <section data-unsaved={unsaved.vehicle || unsaved.scene} onInput={() => setUnsaved(last => ({ ...last, [kind]: true }))} className="operation-panel config-editor" aria-label="仿真配置">
-      <div className="operation-header"><h2>仿真配置</h2><span className="config-state">{changed ? '草稿待应用' : '配置已应用'}</span></div>
-      <div className="operation-tabs" role="group" aria-label="配置类型">
-        <button type="button" aria-pressed={kind === 'vehicle'} disabled={disabled} onClick={() => switchKind('vehicle')}>机型</button>
-        <button type="button" aria-pressed={kind === 'scene'} disabled={disabled} onClick={() => switchKind('scene')}>场景</button>
+    <section data-unsaved={unsaved.vehicle || unsaved.scene} onInput={() => setUnsaved(last => ({ ...last, [kind]: true }))} className="operation-panel config-editor" aria-label={t("仿真配置")}>
+      <div className="operation-header"><h2>{t("仿真配置")}</h2><span className="config-state">{tr(changed ? '草稿待应用' : '配置已应用')}</span></div>
+      <div className="operation-tabs" role="group" aria-label={t("配置类型")}>
+        <button type="button" aria-pressed={kind === 'vehicle'} disabled={disabled} onClick={() => switchKind('vehicle')}>{t("机型")}</button>
+        <button type="button" aria-pressed={kind === 'scene'} disabled={disabled} onClick={() => switchKind('scene')}>{t("场景")}</button>
       </div>
-      {props.session?.policy && <p className="continuation-note">模型使用实验的冻结配置。应用草稿将切换到配平仿真，不会更改模型或训练任务。</p>}
-      <div className="active-config">当前应用 <strong>{active?.name ?? '—'}</strong></div>
-      {catalog && <label className="catalog-select">载入预设或修订
+      {props.session?.policy && <p className="continuation-note">{t("模型使用实验的冻结配置。应用草稿将切换到配平仿真，不会更改模型或训练任务。")}</p>}
+      <div className="active-config">{t("当前应用")} <strong>{active?.name ?? '—'}</strong></div>
+      {catalog && <label className="catalog-select">{t("载入预设或修订")}
         <select disabled={disabled} value={selected[kind] ? revisionOption(selected[kind]!) : ''} onChange={(event) => loadOption(event.target.value)}>
-          <option value="">选择配置…</option>
-          <optgroup label="内置预设">{Object.entries(catalog.builtins).map(([id, config]) => <option key={id} value={`builtin:${id}`}>{config.name}</option>)}</optgroup>
-          {catalog.revisions.length > 0 && <optgroup label="已保存的修订">{catalog.revisions.map((item) => <option key={revisionOption(item)} value={revisionOption(item)}>{item.name} · 修订 {item.revision}</option>)}</optgroup>}
+          <option value="">{t("选择配置…")}</option>
+          <optgroup label={t("内置预设")}>{Object.entries(catalog.builtins).map(([id, config]) => <option key={id} value={`builtin:${id}`}>{tr(config.name)}</option>)}</optgroup>
+          {catalog.revisions.length > 0 && <optgroup label={t("已保存的修订")}>{catalog.revisions.map((item) => <option key={revisionOption(item)} value={revisionOption(item)}>{tr(item.name)} {t("· 修订")} {item.revision}</option>)}</optgroup>}
         </select>
       </label>}
       {draft ? (
         <fieldset className="editor-fields" disabled={disabled}>
           {draft.type === 'vehicle' ? <VehicleFields value={draft} change={props.setVehicle} /> : <SceneFields value={draft} change={props.setScene} />}
         </fieldset>
-      ) : <div className="section-empty">正在读取配置…</div>}
+      ) : <div className="section-empty">{t("正在读取配置…")}</div>}
       <div className="config-actions">
         <button className="action-button primary" type="button" disabled={disabled || !changed || !props.vehicle || !props.scene} onClick={() => void perform(async () => {
           await props.apply()
           setFeedback({ type: 'neutral', text: '已应用机型和场景配置。' })
-        })}>{props.session?.status === 'stopped' || props.session?.status === 'failed' ? '应用并启动' : '应用并重置'}</button>
-        <button className="action-button" type="button" disabled={disabled || !draft} onClick={() => save(false)}>{selected[kind] ? '保存新修订' : '保存配置'}</button>
-        {selected[kind] && <button className="action-button" type="button" disabled={disabled || !draft} onClick={() => save(true)}>另存为新配置</button>}
+        })}>{tr(props.session?.status === 'stopped' || props.session?.status === 'failed' ? '应用并启动' : '应用并重置')}</button>
+        <button className="action-button" type="button" disabled={disabled || !draft} onClick={() => save(false)}>{tr(selected[kind] ? '保存新修订' : '保存配置')}</button>
+        {selected[kind] && <button className="action-button" type="button" disabled={disabled || !draft} onClick={() => save(true)}>{t("另存为新配置")}</button>}
         <button className="action-button quiet" type="button" disabled={disabled || !changed || !active} onClick={() => {
           if (kind === 'vehicle') props.setVehicle(null)
           else props.setScene(null)
           setRevision(null)
           setFeedback(null)
-        }}>恢复当前配置</button>
+        }}>{t("恢复当前配置")}</button>
       </div>
       <details className="training-advanced yaml-editor">
-        <summary>YAML 导入与导出</summary>
-        <label>YAML 内容<textarea rows={7} value={yaml} disabled={disabled} onChange={(event) => setYaml(event.target.value)} /></label>
+        <summary>{t("YAML 导入与导出")}</summary>
+        <label>{t("YAML 内容")}<textarea rows={7} value={yaml} disabled={disabled} onChange={(event) => setYaml(event.target.value)} /></label>
         <div className="yaml-file-picker">
           <label>
             <input className="visually-hidden" type="file" aria-describedby="yaml-file-status" disabled={disabled} accept=".yaml,.yml" onChange={(event) => {
@@ -252,16 +253,16 @@ export function ConfigEditor(props: ConfigEditorProps) {
               event.currentTarget.value = ''
               if (file) readYamlFile(file)
             }} />
-            <span className="action-button">选择 YAML 文件</span>
+            <span className="action-button">{t("选择 YAML 文件")}</span>
           </label>
-          <span id="yaml-file-status" aria-live="polite">{yamlFileName || '未选择文件'}</span>
+          <span id="yaml-file-status" aria-live="polite">{tr(yamlFileName || '未选择文件')}</span>
         </div>
         <div className="config-actions">
-          <button className="action-button" type="button" disabled={disabled || yaml.trim() === ''} onClick={importYaml}>校验并导入</button>
-          <button className="action-button" type="button" disabled={disabled || !draft} onClick={exportYaml}>导出草稿</button>
+          <button className="action-button" type="button" disabled={disabled || yaml.trim() === ''} onClick={importYaml}>{t("校验并导入")}</button>
+          <button className="action-button" type="button" disabled={disabled || !draft} onClick={exportYaml}>{t("导出草稿")}</button>
         </div>
       </details>
-      {feedback && <p className={`form-feedback ${feedback.type}`} role={feedback.type === 'error' ? 'alert' : 'status'}>{feedback.text}</p>}
+      {feedback && <p className={`form-feedback ${feedback.type}`} role={feedback.type === 'error' ? 'alert' : 'status'}>{tr(feedback.text)}</p>}
     </section>
   )
 }

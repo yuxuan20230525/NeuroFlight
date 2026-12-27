@@ -1,3 +1,4 @@
+import { t } from './i18n.ts'
 import { getPreferences } from './preferences.ts'
 import { useEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
@@ -367,9 +368,9 @@ export function Scene({ latest, settings }: SceneProps) {
   }, [latest, revision])
 
   return (
-    <div ref={host} className="scene-canvas" data-testid="scene-canvas" aria-label="实时三维场景">
-      {renderFailed && <div className="scene-error" role="status">三维渲染不可用，遥测仍可读取。
-        <button className="action-button" onClick={() => { setRenderFailed(false); retry(n => n + 1) }}>重新加载三维视图</button></div>}
+    <div ref={host} className="scene-canvas" data-testid="scene-canvas" aria-label={t("实时三维场景")}>
+      {renderFailed && <div className="scene-error" role="status">{t("三维渲染不可用，遥测仍可读取。")}
+        <button className="action-button" onClick={() => { setRenderFailed(false); retry(n => n + 1) }}>{t("重新加载三维视图")}</button></div>}
     </div>
   )
 }

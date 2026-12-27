@@ -1,6 +1,7 @@
 """Verify selection without running a simulator or mutating training artifacts."""
 from hashlib import sha256
 import json
+import sqlite3
 
 import pytest
 
@@ -8,6 +9,7 @@ from neuroflight.configuration import config_sha256
 from neuroflight.training.managed_config import freeze_config, new_v2_task
 from neuroflight.training.registry import Registry
 from neuroflight.training.review_selection import PANEL_SIZE, SCREENING_SEED
+from neuroflight.workbench.policy_preview import best_candidate
 from neuroflight.workbench.preview_catalog import catalog, reviewed_candidate
 
 
@@ -137,3 +139,19 @@ def test_pinning_latest_survives_new_checkpoint_without_falling_forward(tmp_path
     (old/'manifest.json').write_bytes(b'corrupt')
     with pytest.raises(ValueError, match="检查点"):
         select_preview(tmp_path, 'trajectory', 'C', run_id='dynamic', preset='race-fixed', seed=0, reuse=model)
+
+
+def test_first_launch_preview_during_schema_install(tmp_path):
+    database = tmp_path / "experiments.sqlite3"
+    with sqlite3.connect(database) as initial:
+        initial.execute("PRAGMA journal_mode=WAL")
+        initial.execute("BEGIN IMMEDIATE")
+        initial.execute("CREATE TABLE pending (id INTEGER)")
+        assert best_candidate(tmp_path) is None
+        assert catalog(tmp_path) == {"models": []}
+        initial.rollback()
+        assert initial.execute("PRAGMA user_version").fetchone() == (0,)
+        assert initial.execute("SELECT name FROM sqlite_master").fetchall() == []
+        initial.execute("CREATE TABLE unrelated (id INTEGER)")
+        with pytest.raises(sqlite3.OperationalError):
+            best_candidate(tmp_path)

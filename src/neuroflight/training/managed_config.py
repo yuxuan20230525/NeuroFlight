@@ -13,6 +13,7 @@ from neuroflight.envs.hover import (
 from neuroflight.sim.pybullet.airframe import Vec3
 
 from .artifacts import runtime_versions
+from neuroflight.envs.task_defaults import new_v2_task, _unified_v2_course
 from . import reference_contract
 
 
@@ -23,6 +24,7 @@ EPISODE_CONFIG_VERSION = 4
 V2_CONFIG_VERSION = 5
 DEFAULT_PPO_EPISODE_STEPS = 500
 SAC_POLICY_WARMUP = "policy"
+NETWORK_LIMITS = {"layers": (1, 4), "width": (1, 256)}
 PPO_ROLLOUT = 256
 NETWORK = (32, 32)
 PPO_SETTINGS = {"n_steps": PPO_ROLLOUT, "batch_size": 64, "n_epochs": 2, "learning_rate": 3e-4}
@@ -79,6 +81,8 @@ def freeze_config(
     goal_task: dict | None = None, max_episode_steps: int | None = None,
     actor_initialization: str = "fresh", goal_task_v2: dict | None = None,
     reference_observation_version: str | None = None,
+    net_arch: list[int] | None = None, algorithm_overrides: dict | None = None,
+    custom_hook: dict | None = None,
 ) -> dict:
     """验证训练请求并冻结机型、场景、环境契约及软件版本。"""
     if goal_task is not None and (target_position_m is not None or max_episode_steps is not None):
@@ -89,6 +93,10 @@ def freeze_config(
         version = V2_CONFIG_VERSION
     else:
         version = EPISODE_CONFIG_VERSION if goal_task is not None or max_episode_steps is not None else CONFIG_VERSION
+    if net_arch is not None or algorithm_overrides is not None or custom_hook is not None:
+        if algo != "ppo" or (goal_task is None and goal_task_v2 is None):
+            raise ValueError("自定义网络和训练扩展仅支持目标条件 PPO。")
+        version = V2_CONFIG_VERSION
     frozen, resolved = _freeze_config(
         format_version=version, algo=algo, steps=steps, seed=seed, cpu_threads=cpu_threads,
         buffer_size=buffer_size, checkpoint_interval=checkpoint_interval, vehicle=vehicle, scene=scene,
@@ -96,6 +104,7 @@ def freeze_config(
         target_position_m=target_position_m if goal_task is not None or target_position_m is not None else HOVER_TARGET_M,
         goal_task=goal_task, max_episode_steps=max_episode_steps, actor_initialization=actor_initialization,
         goal_task_v2=goal_task_v2, reference_observation_version=reference_observation_version,
+        net_arch=net_arch, algorithm_overrides=algorithm_overrides, custom_hook=custom_hook,
     )
     if goal_task is None and goal_task_v2 is None:
         validate_target_position(resolved.airframe, frozen["target_position_m"])
@@ -170,7 +179,7 @@ def _freeze_config(
     actor_initialization: str = "fresh", policy_warmup: bool = False,
     goal_task_v2: dict | None = None, algorithm_overrides: dict | None = None, net_arch: list | None = None,
     ppo_training_recipe: str | None = None,
-    reference_observation_version: str | None = None,
+    reference_observation_version: str | None = None, custom_hook: dict | None = None,
 ) -> tuple[dict, ResolvedConfiguration]:
     if algo not in ("ppo", "sac"):
         raise ValueError("正式训练算法必须是 PPO 或 SAC。")
@@ -190,21 +199,21 @@ def _freeze_config(
     unified = isinstance(goal_task_v2, dict) and "unified" in goal_task_v2
     reference_preview = reference_observation_version is not None
     if reference_preview:
-        if reference_observation_version not in reference_contract.WIDTHS or not unified or algo != "ppo":
-            raise ValueError("30 或 32 维预判观测仅适用于统一 Actor PPO。")
+        if not isinstance(reference_observation_version, str) or reference_observation_version not in reference_contract.WIDTHS or not unified or algo != "ppo":
+            raise ValueError("预判及消融观测仅适用于统一 Actor PPO。")
         overrides.setdefault("learning_rate", reference_contract.LEARNING_RATE)
     precision = unified or (isinstance(goal_task_v2, dict) and "precision" in goal_task_v2)
     if precision and (algo != "ppo" or ppo_training_recipe is not None):
         raise ValueError("精度训练仅适用于标准 PPO v2。")
     from neuroflight.envs.precision import NETWORK as PRECISION_NETWORK
     network = list(PRECISION_NETWORK if precision else NETWORK) if net_arch is None else net_arch
-    if (not isinstance(network, list) or not 1 <= len(network) <= 4
-            or any(type(width) is not int or not 1 <= width <= 256 for width in network)):
-        raise ValueError("网络应包含 1 至 4 个隐藏层，每层宽度为 1 至 256。")
+    first, last = NETWORK_LIMITS["layers"]
+    minimum, maximum = NETWORK_LIMITS["width"]
+    if (not isinstance(network, list) or not first <= len(network) <= last
+            or any(type(width) is not int or not minimum <= width <= maximum for width in network)):
+        raise ValueError(f"网络应包含 {first} 至 {last} 个隐藏层，每层宽度为 {minimum} 至 {maximum}。")
     if ppo_training_recipe is not None and network != list(NETWORK):
         raise ValueError("稳定到达 PPO 方案使用 32 × 32 策略网络。")
-    if reference_preview and network != [64, 32]:
-        raise ValueError("30 或 32 维预判 Actor 使用 64 × 32 网络。")
     if algo == "ppo":
         if buffer_size is not None:
             raise ValueError("SAC 回放容量仅可用于 SAC 训练。")
@@ -307,8 +316,9 @@ def _freeze_config(
                     config["contract"].update(
                         observation_contract_version=reference_observation_version,
                         observation_dimensions=reference_contract.WIDTHS[reference_observation_version],
-                        reference_lookahead_s=reference_contract.LOOKAHEAD_S,
                     )
+                    if config["contract"]["observation_dimensions"] >= reference_contract.DIMENSIONS:
+                        config["contract"]["reference_lookahead_s"] = reference_contract.LOOKAHEAD_S
                     if reference_observation_version == reference_contract.YAW_VERSION:
                         config["contract"]["yaw_lookahead_s"] = reference_contract.YAW_LOOKAHEAD_S
     elif goal_task is not None:
@@ -328,6 +338,12 @@ def _freeze_config(
         config["target_position_m"] = list(normalize_target_position(target_position_m))
         if actor_initialization != "fresh":
             raise ValueError("旧 Actor 迁移仅适用于目标条件 PPO。")
+    if custom_hook is not None:
+        from .training_hooks import validate_snapshot
+        if algo != "ppo" or ppo_training_recipe or (goal_task is None and goal_task_v2 is None):
+            raise ValueError("训练扩展只支持标准目标条件 PPO。")
+        validate_snapshot(custom_hook)
+        config["custom_hook"] = custom_hook
     if format_version >= V2_CONFIG_VERSION:
         config["algorithm_overrides"] = overrides
     if ppo_training_recipe is not None:
@@ -378,7 +394,7 @@ def _freeze_like(config: dict, *, format_version: int, steps: int, target: Vec3 
         algorithm_overrides=config.get("algorithm_overrides"),
         net_arch=config["net_arch"] if format_version >= V2_CONFIG_VERSION else None,
         ppo_training_recipe=config.get("ppo_training_recipe"),
-        reference_observation_version=config.get("reference_observation_version"),
+        reference_observation_version=config.get("reference_observation_version"), custom_hook=config.get("custom_hook"),
         actor_initialization=config.get("actor_initialization", "fresh"),
         policy_warmup=format_version >= EPISODE_CONFIG_VERSION
         and (retarget or config.get("sac_warmup_action_source") == SAC_POLICY_WARMUP),
@@ -409,61 +425,8 @@ def _merge_task(source, changes):
     return {**previous, **{key: _merge_task(previous.get(key), value) for key, value in changes.items()}}
 
 
-def _unified_v2_course(task: dict, *, initial_stage: str = "A") -> dict:
-    """Carry task settings into a new run with one stage and a fresh success window."""
-    task = {key: value for key, value in task.items() if key not in ("yaw_curriculum", "initial_curriculum_stages")}
-    if isinstance(speed := task.get("speed_curriculum"), dict):
-        task["speed_curriculum"] = {key: value for key, value in speed.items()
-                                    if key not in ("stage_b_step", "stage_c_step")}
-    if isinstance(position := task.get("position_task"), dict):
-        task["position_task"] = {key: value for key, value in position.items()
-                                  if key not in ("stage", "max_stage", "arrival", "curriculum", "max_episode_steps")}
-        if isinstance(stages := position.get("stages"), list):
-            task["position_task"]["stages"] = [
-                {key: value for key, value in stage.items() if key != "initial_linear_velocity_range_m_s"}
-                if isinstance(stage, dict) else stage for stage in stages
-            ]
-    course = task.get("curriculum", {})
-    if isinstance(course, dict):
-        task["curriculum"] = {**course, "initial_stage": initial_stage}
-    return task
-
-
-def new_v2_task(task: dict, *, algo: str) -> dict:
-    """Require unified courses for starts while retaining the historical snapshot parser."""
-    if not isinstance(task, dict):
-        raise ValueError("位置航向 v2 任务配置须为对象。")
-    speed = task.get("speed_curriculum")
-    if (task.keys() & {"yaw_curriculum", "initial_curriculum_stages"}
-            or isinstance(speed, dict) and speed.keys() & {"stage_b_step", "stage_c_step"}):
-        raise ValueError("新建 v2 任务请使用 curriculum 设置任务成功率门槛和统计窗口。")
-    course = task.get("curriculum", {})
-    if isinstance(course, dict) and course.get("initial_stage", "A") != "A":
-        raise ValueError("新建 v2 任务从 A 阶段开始，继承阶段请使用 Fork。")
-    task = _unified_v2_course(task)
-    if "unified" in task:
-        if algo != "ppo":
-            raise ValueError("统一 Actor 仅支持 PPO。")
-        if isinstance(task["unified"], dict) and "version" not in task["unified"]:
-            from neuroflight.envs.route_timing import VERSION as TIMING
-            task["unified"] = {"timing": TIMING, **task["unified"]}
-        return task
-    if "trajectory" in task:
-        from neuroflight.envs.trajectory import DEFAULT_HORIZON
-        task.setdefault("max_episode_steps", DEFAULT_HORIZON)
-        task.setdefault("precision", True)
-    if algo == "ppo":
-        # Explicit unversioned scoring requests retain their v3 preview contract.
-        if "scoring" not in task:
-            task.setdefault("precision", True)
-        if "precision" in task:
-            task.setdefault("yaw_weight", 0.2)
-        task.setdefault("scoring", {})
-    return task
-
-
 def freeze_fork_config(source_config: dict, *, steps: int, seed: int, changes: dict,
-                       inherited_stage: str | None = None) -> dict:
+                       inherited_stage: str | None = None, custom_hook: dict | None = None) -> dict:
     """Apply explicit changes to a private copy of the frozen source settings."""
     resolve_frozen_configuration(source_config)
     allowed = {"algo", "cpu_threads", "buffer_size", "checkpoint_interval", "vehicle", "scene", "goal_task",
@@ -533,7 +496,7 @@ def freeze_fork_config(source_config: dict, *, steps: int, seed: int, changes: d
         algorithm_overrides=overrides, net_arch=changes.get("net_arch",
             None if task_key == "goal_task_v2" and "precision" in task
             and not source_config.get("goal_task_v2", {}).get("precision") else source_config["net_arch"]),
-        ppo_training_recipe=recipe,
+        ppo_training_recipe=recipe, custom_hook=custom_hook if custom_hook is not None else source_config.get("custom_hook"),
         reference_observation_version=changes.get(
             "reference_observation_version",
             source_config.get("reference_observation_version")

@@ -13,7 +13,8 @@ import sys
 async def serve(dist: Path, handshake):
     from . import VERSION
     from .storage import Storage
-    from .service import LocalSession
+    from .service import LocalSession, desktop_router, monitor
+    from .developer import mount_developer
     from neuroflight.workbench.server import create_app
     import uvicorn
 
@@ -24,8 +25,12 @@ async def serve(dist: Path, handshake):
     logging.basicConfig(filename=store.logs / f"desktop-{date.today()}.log", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     os.environ["NEUROFLIGHT_DATA_DIR"] = str(store.data)
+    def configure(app):
+        app.include_router(desktop_router(store))
+        mount_developer(app, store)
+
     app = create_app(store.preferences.get("profile", "x500"), dist, store.data,
-                     start_preview=False, desktop_store=store)
+                     start_preview=False, configure=configure, background=lambda: monitor(store))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         origin = f"http://127.0.0.1:{sock.getsockname()[1]}"

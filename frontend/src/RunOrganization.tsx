@@ -1,3 +1,4 @@
+import { t, tr } from './i18n.ts'
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { errorText, patch, post, remove } from './api.ts'
@@ -20,26 +21,26 @@ export function RunFilterFields({ value, update, categories, groups }: Labels & 
   update: (value: RunFilters) => void
 }) {
   return <>
-    <div className="operation-tabs run-filter-tabs" role="group" aria-label="训练状态">
+    <div className="operation-tabs run-filter-tabs" role="group" aria-label={t("训练状态")}>
       {filters.map(([scope, name]) => <button type="button" key={scope} aria-pressed={value.scope === scope}
-        onClick={() => update({ ...value, scope })}>{name}</button>)}
+        onClick={() => update({ ...value, scope })}>{tr(name)}</button>)}
     </div>
     <div className="typed-form run-filters">
-      <label>名称或实验编号
+      <label>{t("名称或实验编号")}
         <input type="search" maxLength={128} value={value.search} onChange={(event) => update({ ...value, search: event.currentTarget.value })} />
       </label>
       <div className="form-columns">
-        <label>算法<select value={value.algo} onChange={(event) => update({ ...value, algo: event.currentTarget.value as RunFilters['algo'] })}>
-          <option value="">全部</option><option value="ppo">PPO</option><option value="sac">SAC</option>
+        <label>{t("算法")}<select value={value.algo} onChange={(event) => update({ ...value, algo: event.currentTarget.value as RunFilters['algo'] })}>
+          <option value="">{t("全部")}</option><option value="ppo">PPO</option><option value="sac">SAC</option>
         </select></label>
-        <label>排序<select value={value.sort} onChange={(event) => update({ ...value, sort: event.currentTarget.value as RunFilters['sort'] })}>
-          <option value="created_at">创建时间</option><option value="step">训练步数</option>
+        <label>{t("排序")}<select value={value.sort} onChange={(event) => update({ ...value, sort: event.currentTarget.value as RunFilters['sort'] })}>
+          <option value="created_at">{t("创建时间")}</option><option value="step">{t("训练步数")}</option>
         </select></label>
-        <label>分类<select value={value.category} onChange={(event) => update({ ...value, category: event.currentTarget.value })}>
-          <option value="">全部分类</option>{categories.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+        <label>{t("分类")}<select value={value.category} onChange={(event) => update({ ...value, category: event.currentTarget.value })}>
+          <option value="">{t("全部分类")}</option>{categories.map((item) => <option key={item.id} value={item.id}>{tr(item.name)}</option>)}
         </select></label>
-        <label>实验系列<select value={value.group} onChange={(event) => update({ ...value, group: event.currentTarget.value })}>
-          <option value="">全部系列</option>{groups.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+        <label>{t("实验系列")}<select value={value.group} onChange={(event) => update({ ...value, group: event.currentTarget.value })}>
+          <option value="">{t("全部系列")}</option>{groups.map((item) => <option key={item.id} value={item.id}>{tr(item.name)}</option>)}
         </select></label>
       </div>
     </div>
@@ -84,22 +85,22 @@ function GroupingEditor({ kind, items, reload }: { kind: 'categories' | 'groups'
       select(event.currentTarget.value ? Number(event.currentTarget.value) : null)
       setError(null)
     }} disabled={busy}>
-      <option value="">新建{noun}</option>
+      <option value="">{t("新建")}{noun}</option>
       {items.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}
     </select></label>
-    <label>{noun}名称<input name="name" key={item?.id ?? 'new'} defaultValue={item?.name ?? ''} required maxLength={80} /></label>
+    <label>{noun}{t("名称")}<input name="name" key={item?.id ?? 'new'} defaultValue={item?.name ?? ''} required maxLength={80} /></label>
     <div className="job-actions">
-      <button className="action-button" type="submit" disabled={busy}>{item ? '保存名称' : `创建${noun}`}</button>
+      <button className="action-button" type="submit" disabled={busy}>{tr(item ? '保存名称' : `创建${noun}`)}</button>
       {item && kind === 'categories' && <button className="action-button" type="button" disabled={busy}
-        onClick={() => void mutate(async () => { await remove(`${path}/${item.id}`); select(null) })}>删除空分类</button>}
+        onClick={() => void mutate(async () => { await remove(`${path}/${item.id}`); select(null) })}>{t("删除空分类")}</button>}
     </div>
-    {error && <p className="form-feedback error" role="alert">{error}</p>}
+    {error && <p className="form-feedback error" role="alert">{tr(error)}</p>}
   </form>
 }
 
 export function GroupingManagement({ categories, groups, reload }: Labels & { reload: () => void }) {
   return <details className="training-advanced organization-settings">
-    <summary>管理分类与实验系列</summary>
+    <summary>{t("管理分类与实验系列")}</summary>
     <GroupingEditor kind="categories" items={categories} reload={reload} />
     <GroupingEditor kind="groups" items={groups} reload={reload} />
   </details>
@@ -107,13 +108,13 @@ export function GroupingManagement({ categories, groups, reload }: Labels & { re
 
 export function MetadataFields({ run, categories, groups }: Labels & { run?: RunMetadata }) {
   return <>
-    <label>实验名称<input name="display_name" defaultValue={run?.display_name ?? ''} maxLength={120} /></label>
+    <label>{t("实验名称")}<input name="display_name" defaultValue={run?.display_name ?? ''} maxLength={120} /></label>
     <div className="form-columns">
-      <label>分类<select name="category_id" key={categories.map((item) => item.id).join(",")} defaultValue={run?.category_id ?? ''}>
-        <option value="">未分类</option>{categories.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+      <label>{t("分类")}<select name="category_id" key={categories.map((item) => item.id).join(",")} defaultValue={run?.category_id ?? ''}>
+        <option value="">{t("未分类")}</option>{categories.map((item) => <option key={item.id} value={item.id}>{tr(item.name)}</option>)}
       </select></label>
-      <label>实验系列<select name="group_id" key={groups.map((item) => item.id).join(",")} defaultValue={run?.group_id ?? ''}>
-        <option value="">未加入</option>{groups.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+      <label>{t("实验系列")}<select name="group_id" key={groups.map((item) => item.id).join(",")} defaultValue={run?.group_id ?? ''}>
+        <option value="">{t("未加入")}</option>{groups.map((item) => <option key={item.id} value={item.id}>{tr(item.name)}</option>)}
       </select></label>
     </div>
   </>
@@ -150,11 +151,11 @@ export function RunProperties({ run, categories, groups, reload }: Labels & {
   }
 
   return <details className="training-advanced organization-settings">
-    <summary>编辑名称与归类</summary>
+    <summary>{t("编辑名称与归类")}</summary>
     <form className="typed-form" onSubmit={(event) => void submit(event)}>
       <MetadataFields run={run} categories={categories} groups={groups} />
-      {error && <p className="form-feedback error" role="alert">{error}</p>}
-      <div className="job-actions"><button className="action-button" type="submit" disabled={pending}>保存实验信息</button></div>
+      {error && <p className="form-feedback error" role="alert">{tr(error)}</p>}
+      <div className="job-actions"><button className="action-button" type="submit" disabled={pending}>{t("保存实验信息")}</button></div>
     </form>
   </details>
 }
@@ -195,23 +196,23 @@ export function ConfirmRunAction({ run, statusLabel, mode, close, action }: {
     event.preventDefault()
     if (!pending) close()
   }}>
-    <h2 id="run-confirm-title">{purge ? '永久删除实验' : '移入回收站'}</h2>
+    <h2 id="run-confirm-title">{tr(purge ? '永久删除实验' : '移入回收站')}</h2>
     <form className="typed-form" onSubmit={(event) => void submit(event)}>
       <dl className="run-facts">
-        <div><dt>实验</dt><dd>{run.display_name || run.id}{run.display_name && <code>{run.id}</code>}</dd></div>
-        <div><dt>状态</dt><dd>{statusLabel} · {run.step.toLocaleString('zh-CN')} 步</dd></div>
-        <div><dt>数据目录</dt><dd><code>{run.run_dir ?? '—'}</code></dd></div>
-        <div><dt>子实验</dt><dd>{run.child_count ?? '—'}</dd></div>
+        <div><dt>{t("实验")}</dt><dd>{run.display_name || run.id}{run.display_name && <code>{run.id}</code>}</dd></div>
+        <div><dt>{t("状态")}</dt><dd>{statusLabel} · {run.step.toLocaleString('zh-CN')} {t("步")}</dd></div>
+        <div><dt>{t("数据目录")}</dt><dd><code>{run.run_dir ?? '—'}</code></dd></div>
+        <div><dt>{t("子实验")}</dt><dd>{run.child_count ?? '—'}</dd></div>
       </dl>
-      {purge && <label>输入完整实验编号以确认
+      {purge && <label>{t("输入完整实验编号以确认")}
         <input value={confirmed} onChange={(event) => setConfirmed(event.currentTarget.value)} autoComplete="off" required />
       </label>}
-      {purge && !!run.child_count && <p className="form-feedback warning" role="status">仍有子实验引用此实验。</p>}
-      {error && <p className="form-feedback error" role="alert">{error}</p>}
+      {purge && !!run.child_count && <p className="form-feedback warning" role="status">{t("仍有子实验引用此实验。")}</p>}
+      {error && <p className="form-feedback error" role="alert">{tr(error)}</p>}
       <div className="job-actions">
-        <button className="action-button" type="button" onClick={close} disabled={pending}>取消</button>
+        <button className="action-button" type="button" onClick={close} disabled={pending}>{t("取消")}</button>
         <button className="action-button danger" type="submit" disabled={pending || (purge && (confirmed !== run.id || Boolean(run.child_count)))}>
-          {pending ? '正在处理…' : purge ? '永久删除' : '确认移入回收站'}
+          {tr(pending ? '正在处理…' : purge ? '永久删除' : '确认移入回收站')}
         </button>
       </div>
     </form>

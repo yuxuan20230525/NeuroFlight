@@ -14,15 +14,14 @@
 :root[data-accent]{
   --accent-wash:color-mix(in srgb,var(--accent) 10%,var(--panel));
   --accent-line:color-mix(in srgb,var(--accent) 30%,var(--panel));
-  zoom:var(--app-zoom,1);
+  font-family:var(--ui-font,system-ui);
+  font-size:var(--text-size,14px);
 }
 :root[data-theme] body, .workspace-side nav a, .settings-page :is(input,button,select),
 .workspace-content :is(.action-button,.form-feedback,label,input,select,textarea) {font-size:var(--text-size,14px)}
-.workspace-shell,.workspace-side {min-height:calc(100dvh / var(--app-zoom,1))}
-.workspace-side {height:calc(100dvh / var(--app-zoom,1));overflow-y:auto}
 .workspace-side .workspace-toggle {right:2px}
 .workspace-service {margin-top:0}
-.settings-link {display:flex;align-items:center;gap:9px;margin-top:auto;min-height:40px;padding:9px;border-radius:9px;text-decoration:none;color:var(--ink);font-size:var(--text-size,14px)}
+.settings-link {display:flex;align-items:center;gap:9px;min-height:40px;padding:9px;border-radius:9px;text-decoration:none;color:var(--ink);font-size:var(--text-size,14px)}
 .settings-link svg {width:19px;height:19px}
 .settings-link:hover,.settings-nav button:hover {background:var(--surface-hover)}
 .settings-link[aria-current],.settings-nav button[aria-current] {background:var(--accent-wash);color:var(--accent-ink);font-weight:600}
@@ -35,7 +34,7 @@
 .settings-nav button {background:none;border:0;border-radius:8px;padding:9px 12px;text-align:left;color:var(--ink);cursor:pointer}
 .settings-main {min-width:0}
 .settings-main section {margin-bottom:28px}
-.settings-main section h2 {padding:3px 0 16px;margin:0;border-bottom:1px solid var(--line);font-size:19px}
+.settings-main section h2 {padding:3px 0 16px;margin:0;border-bottom:1px solid var(--line);font-size:1.3571rem}
 .settings-main fieldset {padding:0;border:0;margin:0;min-width:0}
 .settings-row {display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:80px;padding:17px 0;border-bottom:1px solid var(--line);font-size:var(--text-size)}
 .setting-title {color:var(--title);font-weight:550}
@@ -51,11 +50,57 @@
 .settings-actions {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .settings-footer {position:sticky;bottom:0;background:var(--page);padding:12px 0 20px}
 .settings-footer .controls-space {flex:1}
-@media(max-width:850px){
-  .workspace-side {height:auto;min-height:0;overflow:visible}
-  .settings-link {margin:0}
+@container screen (max-width:850px){
+
   .settings-layout {grid-template-columns:minmax(0,1fr)}
   .settings-nav {position:static;flex-direction:row;flex-wrap:wrap}
   .settings-nav input {flex-basis:100%}
   .settings-row {flex-wrap:wrap}
+}
+
+/* The layout measures its unscaled viewport once. Zoom affects content, not the HTML viewport. */
+body {zoom:var(--app-zoom,1)}
+#root {container:screen / inline-size}
+input,textarea,select {font-family:inherit}
+.workspace-side {overflow:auto;gap:clamp(8px,calc(var(--app-vh) * 2),21px)}
+.workspace-side > * {flex-shrink:0}
+.workspace-side nav a,.workspace-indicator {white-space:normal;overflow-wrap:anywhere}
+.workspace-side nav svg,.settings-link svg {flex-shrink:0}
+.workspace-side .brand {max-width:100%;font-size:min(1.26rem,19px)}
+.workspace-side .workspace-service {padding-block:0}
+.zoom-bar {margin-top:auto;display:flex;align-items:center;justify-content:space-between;border:1px solid var(--line);background:var(--page);border-radius:10px;overflow:hidden}
+.zoom-bar button {border:0;background:none;cursor:pointer;color:var(--ink);font-size:1.2rem;min-height:32px;min-width:30px;flex:1;padding:.2em}
+.zoom-bar button:nth-child(2){flex:2;color:var(--accent-ink);font-size:.88rem;font-weight:600;font-variant-numeric:tabular-nums}
+.zoom-bar button:hover {background:var(--accent-wash)}
+.zoom-bar button:disabled {opacity:.4;cursor:default}
+.zoom-bar button:focus-visible {outline-offset:-3px}
+.workspace-shell[data-compact=true] .zoom-bar {flex-direction:column}
+.workspace-shell[data-compact=true] .zoom-bar button:nth-child(2){font-size:10px}
+.settings-nav {max-height:calc(var(--app-vh)*100 - 40px);overflow:auto}
+.settings-row select {width:clamp(155px,13rem,260px)}
+.settings-row input:not([type=checkbox]),.settings-row select {flex-shrink:0}
+.settings-row code,.settings-row a,.settings-row strong {overflow-wrap:anywhere;white-space:normal}
+.settings-row .action-button {white-space:normal;max-width:100%}
+.settings-footer {z-index:1}
+.settings-row {flex-wrap:wrap}
+.settings-row > div:first-child {flex:1 1 14em}
+@container screen (max-width:850px){
+  .settings-nav {max-height:none}
+}
+@container screen (max-width:700px) {
+  .workspace-side {position:relative;display:flex;flex-flow:row wrap;align-items:center;justify-content:space-between;gap:6px}
+  .workspace-side nav {order:4;width:100%;flex-basis:100%}
+  .workspace-side nav a {white-space:nowrap}
+  .workspace-shell .workspace-side .zoom-bar {flex-direction:row;width:124px;margin:0}
+  .workspace-side .settings-link {margin:0}
+  .workspace-side .workspace-toggle {display:none}
+  .dialog-footer {flex-wrap:wrap}
+}
+@container screen (max-width:700px) {
+  .workspace-side nav {display:flex;flex-wrap:nowrap;overflow-x:auto;justify-content:flex-start}
+  .workspace-side nav a {flex:none;padding:5px 9px}
+}
+@container screen (max-width:550px) {
+  .train-form-panel .dialog-footer{padding:6px 9px;gap:5px}
+  .train-form-panel .dialog-footer > :first-child{font-size:.78rem}
 }

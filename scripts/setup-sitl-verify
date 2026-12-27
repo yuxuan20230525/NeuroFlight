@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Create an isolated build from a trusted, populated PX4 checkout. No checkout is edited.
+set -euo pipefail
+from=$(realpath "${1:?Usage: scripts/setup-sitl-verify PX4_SOURCE_PATH}")
+dest=${NEUROFLIGHT_SITL_VERIFY:-"$HOME/.local/share/neuroflight/sitl-verify"}
+base=$(realpath "$(dirname "$0")/..")
+templates="$base/src/neuroflight/sitl/templates"
+if [[ ! -d "$templates" ]]; then
+    templates="$base/python/lib/python3.11/site-packages/neuroflight/sitl/templates"
+fi
+test -f "$templates/src/CMakeLists.txt"
+test -f "$from/boards/px4/sitl/default.px4board"
+test -d "$from/.git"
+test ! -e "$dest/px4" || { echo "Choose an empty verification folder"; exit 1; }
+mkdir -p "$dest"/{external/cpp,px4}
+rsync -a --exclude=/build/ --exclude=/docs/ "$from/" "$dest/px4/"
+cp -r "$templates/src" "$dest/external/"
+cd "$dest"
+echo 'namespace neuroflight { constexpr unsigned input_size=32; bool predict(const float*,float*); }' > external/cpp/neuroflight_actor.hpp
+printf '%s\n' '#include "neuroflight_actor.hpp"' 'bool neuroflight::predict(const float*,float*) {return false;}' > external/cpp/neuroflight_actor.cpp
+cmake -S px4 -B build -G Ninja -DCONFIG=px4_sitl_default -DEXTERNAL_MODULES_LOCATION="$PWD/external" -DCMAKE_BUILD_TYPE=Release
+nice -n 10 ninja -C build -j4 px4

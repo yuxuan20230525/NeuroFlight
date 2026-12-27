@@ -46,7 +46,12 @@ class StartRequest(BaseModel):
     max_episode_steps: int | None = None
     goal_task: dict | None = None
     goal_task_v2: dict | None = None
-    reference_observation_version: Literal["planned-reference-v1"] | None = None
+    reference_observation_version: str | None = Field(default=None, min_length=1, max_length=96)
+    reference_initialization: Literal["fresh", "hover"] | None = None
+    task_version: str | None = Field(default=None, min_length=1, max_length=16)
+    net_arch: list[int] | None = Field(default=None, min_length=1, max_length=4)
+    algorithm_overrides: dict | None = None
+    hook_id: str | None = Field(default=None, min_length=1, max_length=160)
     metadata: RunMetadata | None = None
 
 
@@ -101,6 +106,7 @@ class ForkRequest(BaseModel):
     seed: int | None = None
     weight_initialization: Literal["weights", "fresh"] | None = None
     inherit_curriculum_stage: bool = False
+    hook_id: str | None = Field(default=None, min_length=1, max_length=160)
     changes: dict = Field(default_factory=dict)
     metadata: RunMetadata | None = None
 
@@ -152,6 +158,12 @@ def _registry(request: Request):
     return experiment_registry(request.app.state.data_directory_override)
 
 
+@router.get("/tasks")
+def tasks():
+    from neuroflight.training.task_catalog import TASKS, EXPERIMENTS, LATEST
+    return {"tasks": TASKS, "experiments": EXPERIMENTS, "default": LATEST}
+
+
 @router.get("/presets")
 def training_presets():
     from neuroflight.envs.goal_v2 import OBSERVATION_DIMENSION
@@ -159,12 +171,13 @@ def training_presets():
     from neuroflight.envs.precision import NETWORK
     from neuroflight.sim.pybullet.airframe import load_airframe
     from neuroflight.training import reference_contract, reference_warmstart
-    from neuroflight.training.managed_config import PPO_SETTINGS
+    from neuroflight.training.managed_config import NETWORK_LIMITS, PPO_SETTINGS
 
     airframe = load_airframe()
     return {"control_hz": 1 / (airframe.physics_dt * airframe.control_substeps),
             "n_steps": PPO_SETTINGS["n_steps"], "batch_size": PPO_SETTINGS["batch_size"],
             "precision_network": NETWORK, "v2_dimensions": OBSERVATION_DIMENSION,
+            "ppo_settings": PPO_SETTINGS, "network_limits": NETWORK_LIMITS,
             "unified_expansions": {
                 OBSERVATION: {"dimensions": reference_contract.DIMENSIONS,
                               "changes": {"reference_observation_version": reference_contract.VERSION}},
@@ -264,13 +277,23 @@ def _reference_unavailable(request: Request, source: dict) -> str | None:
 
 
 @router.get("/unified/defaults")
-def flight_defaults(request: Request, check_source: bool = False):
+def flight_defaults(request: Request, check_source: bool = False, task_version: str | None = None):
     from neuroflight.training.reference_contract import defaults
 
     reference = defaults()
     if check_source:
         reference["unavailable_reason"] = _reference_unavailable(request, reference["source"])
-    return {**_translate(_flight_preview, FlightPreviewRequest(goal_task_v2={"unified": {}}), None),
+    settings = {}
+    if task_version:
+        from neuroflight.training.task_catalog import TASKS, EXPERIMENTS
+        from neuroflight.envs.unified_course import VERSION
+        found = next((entry for entry in (*TASKS, *EXPERIMENTS) if entry["version"] == task_version and entry["mode"] == "flight"), None)
+        if not found:
+            raise HTTPException(422, "统一 Actor 任务版本无效。")
+        settings = {"version": VERSION}
+        if found["timing"]:
+            settings["timing"] = found["timing"]
+    return {**_translate(_flight_preview, FlightPreviewRequest(goal_task_v2={"unified": settings}), None),
             "reference_observation": reference}
 
 
@@ -323,13 +346,52 @@ def run(request: Request, run_id: str):
     return _translate(lambda: _registry(request).detail(run_id))
 
 
+def _resolve_hook(request, fields):
+    hook_id = fields.pop("hook_id", None)
+    if hook_id is not None:
+        developer = getattr(request.app.state, "developer", None)
+        if developer is None:
+            raise HTTPException(403, "只有桌面开发工作区可选择本机代码。")
+        from neuroflight.training.training_hooks import snapshot
+        for name, digest, files in developer.hooks():
+            if digest == hook_id:
+                fields["custom_hook"] = snapshot(name, files)
+                break
+        else:
+            raise ValueError("训练扩展或项目已经改变，请刷新并重新选择。")
+    return fields
+
+
+def _guard_custom(request, registry, run_id):
+    if getattr(request.app.state, "developer", None) is None and (registry.configuration_snapshot(run_id)["configuration"] or {}).get("custom_hook"):
+        raise HTTPException(403, "包含本机扩展的实验须从桌面版启动。")
+    return registry
+
+
+@router.post("/validate")
+async def validate(request: Request):
+    from neuroflight.training.manager import prepare_experiment
+    from neuroflight.training.task_catalog import describe
+
+    options = await _options(request, StartRequest)
+
+    def preview():
+        fields = _resolve_hook(request, options.model_dump(exclude={"metadata"}))
+        config, _ = prepare_experiment(_registry(request), **fields)
+        if config["algo"] != "ppo":
+            raise ValueError("当前仅支持 PPO 预检。")
+        return describe(config)
+
+    return await run_in_threadpool(_translate, preview)
+
+
 @router.post("/runs", status_code=201)
 async def start(request: Request):
     options = await _options(request, StartRequest)
     fields = options.model_dump(exclude={"metadata"})
     if options.metadata is not None:
         fields["metadata"] = options.metadata.model_dump(exclude_unset=True)
-    return await run_in_threadpool(_translate, lambda: start_experiment(_registry(request), **fields))
+    return await run_in_threadpool(_translate, lambda: start_experiment(_registry(request), **_resolve_hook(request, fields)))
 
 
 @router.post("/runs/{run_id}/continue", status_code=201)
@@ -337,7 +399,8 @@ async def start_continuation(request: Request, run_id: str):
     from neuroflight.training.manager import continue_experiment
 
     options = await _options(request, ContinueRequest)
-    return await run_in_threadpool(_translate, lambda: continue_experiment(_registry(request), run_id, options.additional_steps))
+    return await run_in_threadpool(_translate, lambda: continue_experiment(
+        _guard_custom(request, _registry(request), run_id), run_id, options.additional_steps))
 
 
 @router.post("/runs/{run_id}/retarget", status_code=201)
@@ -351,7 +414,12 @@ async def start_retarget(request: Request, run_id: str):
 @router.post("/runs/{run_id}/actions/{action}")
 def control(request: Request, run_id: str, action: Literal["pause", "stop", "resume"]):
     _mutator(request)
-    return _translate(lambda: control_experiment(_registry(request), run_id, action))
+    def operation():
+        registry = _registry(request)
+        if action == "resume":
+            _guard_custom(request, registry, run_id)
+        return control_experiment(registry, run_id, action)
+    return _translate(operation)
 
 
 @router.patch("/runs/{run_id}")
@@ -364,7 +432,10 @@ async def edit_run(request: Request, run_id: str):
 
 @router.get("/runs/{run_id}/configuration")
 def run_configuration(request: Request, run_id: str):
-    return _translate(lambda: _registry(request).configuration_snapshot(run_id))
+    data = _translate(lambda: _registry(request).configuration_snapshot(run_id))
+    if hook := (data["configuration"] or {}).get("custom_hook"):
+        hook.pop("files", None)
+    return data
 
 
 @router.get("/runs/{run_id}/episodes")
@@ -397,7 +468,8 @@ async def fork_run(request: Request, run_id: str):
     fields = options.model_dump(exclude={"metadata"})
     if options.metadata is not None:
         fields["metadata"] = options.metadata.model_dump(exclude_unset=True)
-    return await run_in_threadpool(_translate, lambda: fork_experiment(_registry(request), run_id, **fields))
+    return await run_in_threadpool(_translate, lambda: fork_experiment(
+        _guard_custom(request, _registry(request), run_id), run_id, **_resolve_hook(request, fields)))
 
 
 @router.get("/{kind}")

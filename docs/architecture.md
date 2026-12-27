@@ -2,6 +2,10 @@
 
 NeuroFlight 使用 PyBullet 作为虚拟四旋翼的物理状态来源。工作站的预览与正式 PPO/SAC 训练分别持有仿真实例，核心训练和评估可由命令行独立运行。PX4 SITL、Gazebo 和 ROS 2 运行于独立的只读验证环境。 [开发路线图](../ROADMAP.md)
 
+## 桌面、浏览器与开发接口
+
+1.1 版在相同的仿真与训练接口之上提供两个独立入口。浏览器连接工作站，桌面程序启动本机专属服务并注入开发工具。环境层持有参考观测、任务默认配置和单步数据契约。使用 SDK 运行单个 DIRECT 环境时，无需加载训练引擎或 HTTP 服务。详见[模块边界与扩展](adr/0004-workstation-modules.md)。
+
 ## 目录与依赖方向
 
 ```text
@@ -13,13 +17,18 @@ NeuroFlight/
 ├── docs/                          # 环境报告、架构和 ADR
 ├── scripts/                       # 锁定环境安装和基线测试
 ├── src/neuroflight/
+│   ├── desktop/                    # 桌面会话、项目编辑和 PTY
+│   ├── sdk/                        # 仿真接口与按需加载的训练客户端
+│   ├── model_export/               # 独立导出、生成 C++、离线数值对照
+│   ├── sitl/                       # 可选的隔离 SITL 只读回放
 │   ├── envs/                       # Gymnasium 悬停任务及契约
 │   ├── configuration.py            # 版本化机型、场景校验和配置修订
 │   ├── training/                   # PPO/SAC、调度、SQLite、检查点和评估
 │   ├── workbench/                  # 独立预览、FastAPI 控制与只读状态流
 │   └── sim/pybullet/               # 仿真生命周期、机型和旋翼模型
 │       └── profiles/               # 内置 X500 与合成 Generic YAML
-├── frontend/                      # 简体中文 React / TypeScript / Three.js 界面
+├── frontend/                      # React / TypeScript / Three.js 界面
+├── desktop/                       # Tauri 窗口与后台进程生命周期
 └── tests/                         # 环境及仿真自动化测试
 ```
 

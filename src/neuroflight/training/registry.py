@@ -793,6 +793,7 @@ class Registry:
             return result
 
     def _summary(self, db, row):
+        from .task_catalog import identify
         config = _stored_configuration(row) or {}
         goal_task = config.get("goal_task")
         goal_task_v2 = config.get("goal_task_v2")
@@ -830,7 +831,9 @@ class Registry:
             "child_count": self._child_count(db, row["id"]),
             "purge_pending": purge is not None, "purge_error": purge["error"] if purge is not None else None,
             "current_episode": self._episode_row(current_episode) if current_episode is not None else None,
-            "contract": config.get("contract"),
+            "contract": config.get("contract"), "task_version": identify(config), "net_arch": config.get("net_arch"),
+            "custom_hook": ({k: v for k, v in config["custom_hook"].items() if k != "files"}
+                            if "custom_hook" in config else None),
             **({"reference_transfer": config["reference_transfer"]} if "reference_transfer" in config else {}),
             "artifact_bytes": bytes_used,
             "created_at": timestamp(row["created_at"]), "updated_at": timestamp(row["updated_at"]),

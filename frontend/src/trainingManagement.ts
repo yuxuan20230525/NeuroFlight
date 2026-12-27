@@ -34,6 +34,7 @@ export type ForkOrigin = {
 }
 
 export type ForkRequest = {
+  hook_id?: string
   checkpoint_id: string
   steps: number
   seed: number | null

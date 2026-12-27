@@ -2,15 +2,13 @@
 
 from collections.abc import Callable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass
-from math import isfinite
-from numbers import Real
 
 import numpy as np
 
+from neuroflight.envs.transition import Transition, finite_score
 from neuroflight.configuration import resolve_pair
 from neuroflight.envs.goal import GoalConditionedEnv
-from neuroflight.training.managed_config import new_v2_task
+from neuroflight.envs.task_defaults import new_v2_task
 
 
 def make_env(*, goal_task: dict | None = None, goal_task_v2: dict | None = None,
@@ -33,31 +31,12 @@ def make_env(*, goal_task: dict | None = None, goal_task_v2: dict | None = None,
 
         return PositionYawEnv(configuration=configuration, task=task)
 
-    from neuroflight.training.reference_ablation_env import make_position_yaw_environment
+    from neuroflight.envs.reference import make_position_yaw_environment
 
     return make_position_yaw_environment(
         configuration=configuration, task=task,
         config={"reference_observation_version": reference_observation_version},
     )
-
-
-@dataclass(frozen=True, slots=True)
-class Transition:
-    """Detached inputs for a step metric or an alternative offline reward."""
-
-    observation: np.ndarray
-    action: np.ndarray
-    next_observation: np.ndarray
-    reward: float
-    terminated: bool
-    truncated: bool
-    info: dict
-
-
-def _score(value, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value):
-        raise ValueError(f"{name} 必须返回有限实数。")
-    return float(value)
 
 
 def run_episode(policy: Callable[[np.ndarray], np.ndarray], *, seed: int,
@@ -89,9 +68,9 @@ def run_episode(policy: Callable[[np.ndarray], np.ndarray], *, seed: int,
                 step = Transition(observation, np.array(action, copy=True), following.copy(),
                                   float(base), terminated, truncated, deepcopy(info))
                 if reward is not None:
-                    custom_return += _score(reward(step), "自定义奖励")
+                    custom_return += finite_score(reward(step), "自定义奖励")
                 for name, callback in callbacks.items():
-                    totals[name] += _score(callback(step), name)
+                    totals[name] += finite_score(callback(step), name)
             if terminated or truncated:
                 count = info["decision_step"]
                 return {

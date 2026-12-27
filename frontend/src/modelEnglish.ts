@@ -1,0 +1,23 @@
+export const modelEnglish: Record<string, string> = {
+  'PX4 推理开发包': 'PX4 inference kit',
+  '仅 Actor 参数与输入输出说明': 'Actor parameters and I/O schemas',
+  '完整续训包': 'Full training checkpoint',
+  '实验配置与机型场景': 'Training, vehicle and scene configuration',
+  '通过': 'Passed', '未通过': 'Failed', '未配置': 'Not configured', '未执行': 'Skipped',
+  '本机 C++ 对照': 'Local C++ comparison', '实际检查点': 'Verified checkpoint',
+  '样本通过率': 'Sample pass rate', '最大绝对误差 / 容限': 'Max absolute error / tolerance',
+  'Actor 参数大小': 'Actor parameter size', '平均单次推理': 'Mean inference time',
+  '四路最大误差': 'Max errors per rotor', '组': 'samples', '最大误差': 'Max error',
+  '保存对照报告': 'Save comparison report', '已生成导出包，请选择保存位置。': 'Archive ready. Select where to save it.',
+  '导出模型与配置 · PX4 推理验证': 'Export model and settings · Verify PX4 inference',
+  '导出内容': 'Export format', '选择检查点': 'Choose checkpoint', '暂无可用检查点': 'No checkpoint available',
+  '配置及续训包可能包含自定义代码，请在分享前检查。': 'Settings and checkpoint bundles can include custom code. Review before sharing.',
+  '关闭探索，仅供隔离仿真。验证会重新生成真实观测，先在本机对照，再由已配置的 PX4 SITL 回放。':
+    'Deterministic simulation only. Verification compares fresh simulated observations locally, then replays them in PX4 SITL if configured.',
+  '导出 ZIP': 'Export ZIP', '核对四路输出': 'Compare all four outputs',
+  '正在校验并生成，请稍候…': 'Verifying and preparing files…',
+  'PX4 SITL 四路输出一致，未接入执行器。': 'All four PX4 SITL outputs match. No actuators connected.',
+  '未配置独立 PX4 SITL 验证工程。请参阅模型导出文档。': 'Separate PX4 SITL verifier not configured. See the export guide.',
+  '本机输出不一致，未启动 SITL。': 'Local comparison failed. SITL was skipped.',
+  'PX4 回放与导出的控制输出不一致。': 'PX4 replay output does not match.',
+}

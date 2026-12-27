@@ -1,3 +1,4 @@
+import { t } from './i18n.ts'
 import type { PreviewSession } from './configuration.ts'
 import type { CourseStage } from './trainingTaskV2.ts'
 import type { RouteDefaults } from './trajectory.ts'
@@ -5,7 +6,7 @@ import type { RouteDefaults } from './trajectory.ts'
 type Checkpoint = { checkpoint: string; step: number; model_sha256: string }
 export type Preset = { id: string; label: string; description: string }
 export type PreviewModel = {
-  number: number; run_id: string; created_at: number; display_name: string
+  number: number; task_version?: string | null; run_id: string; created_at: number; display_name: string
   kind: 'trajectory' | 'hover'; dimensions: number; unified: boolean; motion: boolean
   presets: Record<CourseStage, Preset[]>
   latest: Checkpoint | null
@@ -34,7 +35,7 @@ const created = new Intl.DateTimeFormat('zh-CN', {
 
 export function modelLabel(model: PreviewModel) {
   return [modelNumber(model), created.format(model.created_at * 1000),
-    model.kind === 'hover' ? '最佳悬停模型 · ' + model.dimensions + ' 维基线' : model.display_name].join('　')
+    [model.task_version, model.dimensions + ' ' + t('维'), model.kind === 'hover' ? t('最佳悬停模型') : model.display_name].filter(Boolean).join(' · ')].join('　')
 }
 
 export function modelOptions(model: PreviewModel, stage: CourseStage, previous?: LivePolicy | null): PreviewOptions {

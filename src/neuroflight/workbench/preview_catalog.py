@@ -5,10 +5,11 @@ import json
 import re
 import sqlite3
 
+from neuroflight.training.task_catalog import identify
 from neuroflight.training.artifacts import training_data_directory
 from neuroflight.training.managed_config import resolve_frozen_configuration
 from neuroflight.training.review_selection import panel_passes
-from .policy_preview import STAGES, _best_in_run, best_candidate, trajectory_candidate
+from .policy_preview import STAGES, _best_in_run, best_candidate, empty_registry, trajectory_candidate
 
 
 _RUN_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
@@ -72,6 +73,8 @@ def catalog(data_dir=None):
     hover = best_candidate(root)
     models = []
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        if empty_registry(db):
+            return {"models": []}
         rows = db.execute("""SELECT r.id, r.config, r.created_at, m.display_name, r.status
                              FROM runs r LEFT JOIN run_metadata m ON m.run_id=r.id
                              WHERE m.deleted_at IS NULL ORDER BY r.created_at, r.id""").fetchall()
@@ -97,7 +100,7 @@ def catalog(data_dir=None):
                     "number": len(models) + 1, "run_id": run_id,
                     "display_name": name or run_id, "created_at": created_at, "status": status,
                     "kind": "trajectory" if trajectory else "hover",
-                    "dimensions": config["contract"]["observation_dimensions"],
+                    "dimensions": config["contract"]["observation_dimensions"], "task_version": identify(config),
                     "unified": bool(task.get("unified")), "motion": bool(trajectory and trajectory.get("motion")),
                     "best": best, "latest": latest,
                     "presets": {stage: preview_presets(config, stage) for stage in STAGES},

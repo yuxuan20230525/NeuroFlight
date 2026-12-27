@@ -52,16 +52,15 @@ async def _read_ack(socket: WebSocket, preview: Preview) -> str | None:
 
 
 def create_app(profile: str = "x500", dist: Path | None = None, data_dir: Path | None = None, *,
-               start_preview: bool = True, desktop_store=None) -> FastAPI:
+               start_preview: bool = True, configure=None, background=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app):
         controller = PreviewController(profile, data_dir)
         app.state.preview = controller
         monitor_task = None
         try:
-            if desktop_store:
-                from neuroflight.desktop.service import monitor
-                monitor_task = asyncio.create_task(monitor(desktop_store))
+            if background:
+                monitor_task = asyncio.create_task(background())
             if start_preview:
                 await controller.change("start")
             yield
@@ -75,9 +74,10 @@ def create_app(profile: str = "x500", dist: Path | None = None, data_dir: Path |
                   openapi_url=None, docs_url=None, redoc_url=None)
     app.state.data_directory_override = data_dir
     app.include_router(config_router)
-    if desktop_store:
-        from neuroflight.desktop.service import desktop_router
-        app.include_router(desktop_router(desktop_store))
+    if configure:
+        configure(app)
+    from .model_api import router as model_router
+    app.include_router(model_router)
 
     from .training_api import router as training_router
 

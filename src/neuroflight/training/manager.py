@@ -53,14 +53,23 @@ def _spawn(registry, run_id, attempt, config, slot):
     Thread(target=child.wait, name="训练进程回收", daemon=True).start()
 
 
-def start_experiment(registry: Registry, *, vehicle=None, scene=None, metadata=None, **options):
+def prepare_experiment(registry: Registry, *, vehicle=None, scene=None, reference_initialization=None,
+                       task_version=None, **options):
+    """Pure configuration + optional legacy actor lookup, shared by start and validate."""
+    from .task_catalog import validate_version
     from .managed_config import DEFAULT_PPO_EPISODE_STEPS, freeze_config, new_v2_task
     from . import reference_contract
 
     vehicle, vehicle_revision = _preset(registry.root, "vehicle", vehicle)
     scene, scene_revision = _preset(registry.root, "scene", scene)
-    reference_preview = options.get("reference_observation_version") == reference_contract.VERSION
-    if reference_preview and all(
+    reference_version = options.get("reference_observation_version")
+    if reference_initialization not in (None, "fresh", "hover") or (
+        reference_initialization == "hover" and reference_version != reference_contract.VERSION
+    ):
+        raise ValueError("历史悬停迁移仅支持 30 维预判任务。")
+    # Older clients selected this contract to request migration from the fixed 19D teacher.
+    reference_preview = reference_version == reference_contract.VERSION and reference_initialization != "fresh"
+    if reference_version and all(
         options.get(field) is None for field in ("goal_task", "goal_task_v2", "target_position_m", "max_episode_steps")
     ):
         options["goal_task_v2"] = {"unified": {}}
@@ -70,27 +79,33 @@ def start_experiment(registry: Registry, *, vehicle=None, scene=None, metadata=N
         options.get(field) is None for field in ("goal_task", "goal_task_v2", "max_episode_steps")
     ):
         options["max_episode_steps"] = DEFAULT_PPO_EPISODE_STEPS
+    if reference_preview:
+        source_id = reference_contract.SOURCE_RUN
+        source = registry.configuration_snapshot(source_id)["configuration"]
+        vehicle = source["vehicle"] if vehicle is None else vehicle
+        scene = source["scene"] if scene is None else scene
+    config = freeze_config(
+        **options, vehicle=vehicle, scene=scene, configuration_revisions={
+            kind: revision for kind, revision in (("vehicle", vehicle_revision), ("scene", scene_revision))
+            if revision is not None
+        },
+    )
+    actor = None
+    if reference_preview:
+        from .reference_initial import prepare_hover_actor
+
+        config["reference_transfer"], actor = prepare_hover_actor(
+            registry.run_path(source_id), source, reference_contract.SOURCE_CHECKPOINT,
+            config, model_sha256=reference_contract.SOURCE_MODEL_SHA256,
+        )
+    validate_version(config, task_version)
+    return config, actor
+
+
+def start_experiment(registry: Registry, *, metadata=None, **options):
     with training_slot() as slot:
         registry.reconcile()
-        if reference_preview:
-            source_id = reference_contract.SOURCE_RUN
-            source = registry.configuration_snapshot(source_id)["configuration"]
-            vehicle = source["vehicle"] if vehicle is None else vehicle
-            scene = source["scene"] if scene is None else scene
-        config = freeze_config(
-            **options, vehicle=vehicle, scene=scene, configuration_revisions={
-                kind: revision for kind, revision in (("vehicle", vehicle_revision), ("scene", scene_revision))
-                if revision is not None
-            },
-        )
-        actor = None
-        if reference_preview:
-            from .reference_initial import prepare_hover_actor
-
-            config["reference_transfer"], actor = prepare_hover_actor(
-                registry.run_path(source_id), source, reference_contract.SOURCE_CHECKPOINT,
-                config, model_sha256=reference_contract.SOURCE_MODEL_SHA256,
-            )
+        config, actor = prepare_experiment(registry, **options)
         run_id = _launch(registry, config, slot, metadata=metadata, initial_actor=actor)
     return registry.detail(run_id)
 
@@ -98,6 +113,8 @@ def start_experiment(registry: Registry, *, vehicle=None, scene=None, metadata=N
 def _launch(registry, config, slot, *, continuation=None, retarget=None, fork=None, metadata=None,
             initial_actor=None):
     from neuroflight.configuration import export_yaml
+    from .training_hooks import preflight
+    preflight(config)
 
     if (config.get("goal_task_v2", {}).get("trajectory", {}).get("motion", {}).get("hold_anchor")
             and continuation is None and (not fork or fork["weight_initialization"] != "weights")):
@@ -228,7 +245,7 @@ def _fork_curriculum_stage(config: dict, checkpoint: dict) -> str:
 def fork_experiment(registry: Registry, run_id: str, *, checkpoint_id: str, steps: int,
                     seed: int | None = None, weight_initialization: str | None = None,
                     inherit_curriculum_stage: bool = False, changes: dict | None = None,
-                    metadata: dict | None = None):
+                    metadata: dict | None = None, custom_hook: dict | None = None):
     from .checkpoints import verify_fork_checkpoint
     from .managed_config import fork_weights_compatible, freeze_fork_config
 
@@ -246,7 +263,7 @@ def fork_experiment(registry: Registry, run_id: str, *, checkpoint_id: str, step
         # forks and resumes must not reapply it.
         settings = {k: v for k, v in changes.items() if k != "reference_initialization"}
         config = freeze_fork_config(source, steps=steps, seed=randbits(32) if seed is None else seed,
-                                    changes=settings, inherited_stage=inherited)
+                                    changes=settings, inherited_stage=inherited, custom_hook=custom_hook)
         compatible = fork_weights_compatible(source, config)
         initialization = weight_initialization or ("weights" if compatible else "fresh")
         if initialization == "weights" and not compatible:
@@ -256,6 +273,12 @@ def fork_experiment(registry: Registry, run_id: str, *, checkpoint_id: str, step
             validate(source, config, changes["reference_initialization"], initialization)
         inherited_metadata = {key: source_metadata[key] for key in ("category_id", "group_id")}
         inherited_metadata.update(metadata or {})
+        def describe_change(doc, key):
+            value = doc.get(key)
+            if key == "custom_hook" and value:
+                return {k: v for k, v in value.items() if k != "files"}
+            return value
+
         lineage = {
             "source_run_id": run_id, "source_checkpoint_id": checkpoint["checkpoint_id"],
             "source_step": checkpoint["step"], "source_model_sha256": checkpoint["model_sha256"],
@@ -263,7 +286,7 @@ def fork_experiment(registry: Registry, run_id: str, *, checkpoint_id: str, step
             "weight_initialization": initialization, "inherit_curriculum_stage": inherit_curriculum_stage,
             "changes": changes,
             "configuration_diff": {
-                key: {"source": source.get(key), "chosen": config.get(key)}
+                key: {"source": describe_change(source, key), "chosen": describe_change(config, key)}
                 for key in sorted(source.keys() | config.keys()) if source.get(key) != config.get(key)
             },
         }

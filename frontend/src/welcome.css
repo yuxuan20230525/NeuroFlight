@@ -1,0 +1,38 @@
+dialog.welcome[open]{position:fixed;inset:0;box-sizing:border-box;max-width:none;max-height:none;width:100%;height:100%;padding:1.5rem;margin:0;overflow:auto;border:0;display:grid;place-items:center;text-align:center;color:var(--ink);background:radial-gradient(ellipse 70% 55% at 34% 17%,color-mix(in srgb,#bfb2ff 19%,transparent),transparent),radial-gradient(ellipse at 78% 84%,color-mix(in srgb,#74dff5 12%,transparent),transparent),var(--page)}
+/* One sky remains mounted while the modal opens, closes and the page changes. */
+.workspace-shell { isolation: isolate; }
+.particle-sky {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  width: 100%;
+  height: calc(100 * var(--app-vh, 1vh));
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 70% 55% at 34% 17%, rgb(158 136 255 / 9%), transparent),
+    radial-gradient(ellipse at 78% 84%, rgb(83 194 255 / 9%), transparent);
+}
+.workspace-shell:has(> .welcome[open]) > :is(.workspace-side, .workspace-content) { visibility: hidden; }
+.particle-sky ~ dialog.welcome[open], dialog.welcome::backdrop { background: transparent; }
+.particle-sky ~ .workspace-side { background: color-mix(in srgb, var(--surface) 78%, transparent); }
+.particle-sky ~ .workspace-content :is(.overview-panel, .course-history, .dev-intro) {
+  background: color-mix(in srgb, var(--panel) 77%, transparent);
+}
+.particle-sky ~ .workspace-content .overview-run {
+  background: linear-gradient(125deg, color-mix(in srgb, var(--accent-wash) 88%, transparent),
+    color-mix(in srgb, var(--page) 72%, transparent) 65%);
+}
+.welcome-inner{position:relative;min-width:0;max-width:100%;animation:greet .55s ease-out}
+.welcome-brand{display:flex;justify-content:center;align-items:center;gap:.55em;letter-spacing:-.03em;font-size:1.38rem;font-weight:660;color:var(--title)}
+.welcome-brand svg{color:var(--accent)}
+.welcome h1{font-size:clamp(2rem,5.3vw,5.4rem);line-height:1.4;letter-spacing:-.045em;font-weight:800;overflow-wrap:anywhere;margin:.5em 0;background:linear-gradient(112deg,var(--title) 4%,var(--accent-ink) 50%,#526bef 85%,#2399b5);background-clip:text;-webkit-background-clip:text;color:transparent}
+.welcome label{font-size:1.14rem;color:var(--ink)}
+.welcome form>div{display:flex;gap:.6rem;max-width:27rem;margin:1.4rem auto 1rem}
+.welcome input,.welcome button{border-radius:.78rem;padding:.85rem 1.1rem;font:inherit}
+.welcome input{flex:1 1 auto;min-width:0;border:1px solid var(--accent-line);background:var(--panel);color:var(--ink)}
+.welcome button{cursor:pointer;border:0;color:var(--accent-ink);background:var(--accent-wash);font-weight:550}
+.welcome form button{background:var(--accent-ink);color:var(--page);white-space:nowrap}
+.welcome button:disabled{opacity:.55;cursor:default}
+.welcome small{color:var(--muted)}
+@keyframes greet{from{opacity:0;transform:translateY(9px)}}
+@media(prefers-reduced-motion:reduce){.welcome-inner{animation:none}}

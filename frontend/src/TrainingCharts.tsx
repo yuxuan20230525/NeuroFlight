@@ -1,3 +1,4 @@
+import { t, tr } from './i18n.ts'
 import { useMemo, useState, type FormEvent } from 'react'
 import { useApi } from './api.ts'
 import { MetricChart, type ChartMarker, type Point } from './MetricChart.tsx'
@@ -122,46 +123,46 @@ export function TrainingCharts({ runId, active, episodes, resources, v2, goal, c
     const form = new FormData(event.currentTarget)
     setRange([Number(form.get('from')), Number(form.get('to'))].sort((a, b) => a-b) as [number, number])
   }
-  return <section className="training-charts" aria-label="训练曲线">
-    <div className="chart-heading"><h3>训练曲线</h3>
-      <span>{group === '系统资源' ? '资源采样' : '训练回合 · 带探索'}</span></div>
-    <div className="operation-tabs chart-groups" role="group" aria-label="指标分组">
+  return <section className="training-charts" aria-label={t("训练曲线")}>
+    <div className="chart-heading"><h3>{t("训练曲线")}</h3>
+      <span>{tr(group === '系统资源' ? '资源采样' : '训练回合 · 带探索')}</span></div>
+    <div className="operation-tabs chart-groups" role="group" aria-label={t("指标分组")}>
       {Object.keys(groups).filter(name => groups[name].some(key => supported(key, v2, goal))).map(name =>
-        <button type="button" key={name} aria-pressed={name === group} onClick={() => { setGroup(name); setRange(null); setShowReference(null) }}>{name}</button>)}
+        <button type="button" key={name} aria-pressed={name === group} onClick={() => { setGroup(name); setRange(null); setShowReference(null) }}>{tr(name)}</button>)}
     </div>
     <div className="chart-controls">
-      <label>指标<select value={chart} onChange={event => { setMetric(event.target.value as ChartKey); setRange(null); setShowReference(null) }}>
+      <label>{t("指标")}<select value={chart} onChange={event => { setMetric(event.target.value as ChartKey); setRange(null); setShowReference(null) }}>
         {options.map(key => <option key={key} value={key}>{charts[key].label}</option>)}
       </select></label>
-      <label>数据<select value={window} onChange={event => setWindow(Number(event.target.value))}>
-        <option value={0}>原始</option><option value={20}>最近 20 个点滑动平均</option>
+      <label>{t("数据")}<select value={window} onChange={event => setWindow(Number(event.target.value))}>
+        <option value={0}>{t("原始")}</option><option value={20}>{t("最近 20 个点滑动平均")}</option>
       </select></label>
-      <label>区间<select value={scope} onChange={event => { setScope(event.target.value as Scope); setRange(null) }}>
-        <option value="recent">近期</option><option value="all">全部</option><option value="custom">自定义</option>
+      <label>{t("区间")}<select value={scope} onChange={event => { setScope(event.target.value as Scope); setRange(null) }}>
+        <option value="recent">{t("近期")}</option><option value="all">{t("全部")}</option><option value="custom">{t("自定义")}</option>
       </select></label>
     </div>
     {scope === 'custom' && <form className="chart-controls chart-range" onSubmit={applyRange}>
-      <label>起点（{clock ? '秒' : '步'}）<input type="number" name="from" min={0} required defaultValue={0} /></label>
-      <label>终点（{clock ? '秒' : '步'}）<input type="number" name="to" min={0} required /></label>
-      <button className="action-button" type="submit">应用范围</button>
+      <label>{t("起点（")}{tr(clock ? '秒' : '步')}）<input type="number" name="from" min={0} required defaultValue={0} /></label>
+      <label>{t("终点（")}{tr(clock ? '秒' : '步')}）<input type="number" name="to" min={0} required /></label>
+      <button className="action-button" type="submit">{t("应用范围")}</button>
     </form>}
     {reference != null && <label className="chart-reference">
       <input type="checkbox" checked={displayReference} onChange={event => setShowReference(event.currentTarget.checked)} />
-      {chart === 'returns' ? '理论回报上限' : '验收门槛'} · {scoreValue(reference, chart === 'returns' ? '分' : spec.unit)}
+      {tr(chart === 'returns' ? '理论回报上限' : '验收门槛')} · {tr(scoreValue(reference, chart === 'returns' ? '分' : spec.unit))}
     </label>}
-    {historical.error && <p className="form-feedback error" role="alert">{historical.error}
-      <button type="button" className="run-link" onClick={historical.reload}>重试</button></p>}
-    {readHistory && !historical.value && !historical.error ? <p className="empty-chart">正在读取历史曲线…</p>
-      : <MetricChart label={spec.label} series={series} unit={spec.unit} markers={markers}
+    {historical.error && <p className="form-feedback error" role="alert">{tr(historical.error)}
+      <button type="button" className="run-link" onClick={historical.reload}>{t("重试")}</button></p>}
+    {readHistory && !historical.value && !historical.error ? <p className="empty-chart">{t("正在读取历史曲线…")}</p>
+      : <MetricChart label={tr(spec.label)} series={series} unit={spec.unit} markers={markers}
         reference={displayReference ? reference : undefined} yDomain={successChart ? [0, 100] : undefined}
         xDomain={scope === 'custom' && range ? range : undefined} dots={chart === 'stable_arrival'} />}
     <div className="chart-axis-label">{xTitle}{spec.unit && ' · ' + spec.unit}
-      {historical.value && historical.value.scanned > series.length
-        ? ` · ${historical.value.scanned.toLocaleString('zh-CN')} 个采样点，保留区间峰谷` : ''}</div>
+      {tr(historical.value && historical.value.scanned > series.length
+        ? ` · ${historical.value.scanned.toLocaleString('zh-CN')} 个采样点，保留区间峰谷` : '')}</div>
     {selectedMarkers.length > 0 && !clock && <details className="chart-events">
-      <summary>课程与恢复标记</summary>
+      <summary>{t("课程与恢复标记")}</summary>
       <ul>{selectedMarkers.map((mark, index) =>
-        <li key={mark.x + ':' + index}>{mark.x.toLocaleString('zh-CN')} 步 · {mark.label}</li>)}</ul>
+        <li key={mark.x + ':' + index}>{mark.x.toLocaleString('zh-CN')} {t("步 ·")} {tr(mark.label)}</li>)}</ul>
     </details>}
   </section>
 }

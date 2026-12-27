@@ -1,12 +1,7 @@
 """Frozen input contract and source for planned-reference PPO."""
 
-VERSION = "planned-reference-v1"
-DIMENSIONS = 30
-YAW_VERSION = "planned-reference-yaw-v2"
-YAW_DIMENSIONS = 32
-YAW_LOOKAHEAD_S = .20
-WIDTHS = {VERSION: DIMENSIONS, YAW_VERSION: YAW_DIMENSIONS}
-LOOKAHEAD_S = 0.30
+from neuroflight.envs.reference import VERSION, DIMENSIONS, YAW_VERSION, YAW_DIMENSIONS, YAW_LOOKAHEAD_S, WIDTHS, LOOKAHEAD_S
+
 DEFAULT_STEPS = 256_000_000
 LEARNING_RATE = 3e-6
 SOURCE_RUN = "20261214T113824Z-ppo-ca9e80f6bf"

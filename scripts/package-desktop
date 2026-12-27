@@ -25,6 +25,7 @@ desktop-file-validate desktop/neuroflight.desktop
 install -Dm644 desktop/neuroflight.desktop "$stage/usr/share/applications/neuroflight.desktop"
 install -Dm644 desktop/icons/icon.png "$stage/usr/share/icons/hicolor/256x256/apps/neuroflight.png"
 install -Dm644 LICENSE "$stage/usr/share/doc/neuroflight/copyright"
+install -Dm755 scripts/setup-sitl-verify "$app/scripts/setup-sitl-verify"
 cp -R frontend/dist "$app/frontend"
 cp -R docs examples README.md NOTICE LICENSE SECURITY.md CONTRIBUTING.md ROADMAP.md "$app/"
 .venv/bin/python -B scripts/dependency-notices.py "$app/third-party"
@@ -44,6 +45,7 @@ Version: $version
 Architecture: amd64
 Maintainer: NeuroFlight contributors <yuxuan20230525@users.noreply.github.com>
 Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64, libgl1, libx11-6, libstdc++6, libgcc-s1, libgomp1, openssl, ca-certificates, xdg-utils, libnotify-bin, zenity
+Recommends: g++, ninja-build
 Installed-Size: $(du -sk "$app" |cut -f1)
 Section: science
 Priority: optional

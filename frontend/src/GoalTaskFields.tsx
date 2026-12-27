@@ -1,3 +1,4 @@
+import { t, tr } from './i18n.ts'
 import { useState } from 'react'
 
 const axes = ['X', 'Y', 'Z'] as const
@@ -81,29 +82,29 @@ export function goalTaskFromForm(form: FormData): GoalTask {
 function RangeFields({ name, label, values }: { name: string; label: string; values: AxisRanges }) {
   const angular = name.endsWith('initial_rpy_offset_range_rad')
   return <fieldset className="goal-range-fields">
-    <legend>{label}</legend>
+    <legend>{tr(label)}</legend>
     <div className="goal-ranges-grid">{axes.map((axis, index) => {
       const heading = angular ? ['Roll', 'Pitch', 'Yaw'][index] : axis
-      return <div key={axis} className="goal-axis-range" role="group" aria-label={heading}>
-        <span>{heading}</span>
-        <input type="number" aria-label={`${heading} 下限`} name={`${name}-${axis}-min`} step="any" defaultValue={values[index][0]} required />
-        <input type="number" aria-label={`${heading} 上限`} name={`${name}-${axis}-max`} step="any" defaultValue={values[index][1]} required />
+      return <div key={axis} className="goal-axis-range" role="group" aria-label={tr(heading)}>
+        <span>{tr(heading)}</span>
+        <input type="number" aria-label={tr(`${heading} 下限`)} name={`${name}-${axis}-min`} step="any" defaultValue={values[index][0]} required />
+        <input type="number" aria-label={tr(`${heading} 上限`)} name={`${name}-${axis}-max`} step="any" defaultValue={values[index][1]} required />
       </div>
     })}</div>
   </fieldset>
 }
 
 export function EpisodeLengthField({ value }: { value: number }) {
-  return <label>单回合最大步数（max_episode_steps）
+  return <label>{t("单回合最大步数（max_episode_steps）")}
     <input type="number" name="max_episode_steps" min={1} max={100000} step={1} defaultValue={value} required />
   </label>
 }
 
 export function PositionRangeFields({ stages, unified = false }: { stages: PositionTask['stages']; unified?: boolean }) {
   return <details className="training-advanced goal-options">
-    <summary>目标位置与初始状态范围</summary>
+    <summary>{t("目标位置与初始状态范围")}</summary>
     {stages.map((values, index) => <details className="training-advanced goal-stage" key={index}>
-      <summary>阶段 {unified ? 'ABC'[index] : index + 1} · {stageLabels[index]}</summary>
+      <summary>{t("阶段")} {unified ? 'ABC'[index] : index + 1} · {tr(stageLabels[index])}</summary>
       {(unified ? v2RangeKeys : rangeKeys).map((key) => {
         const range = values[key]
         return range && <RangeFields name={`${index}-${key}`} key={key} label={stageRanges[key]} values={range} />
@@ -118,28 +119,28 @@ export function GoalTaskFields({ defaults, wizard }: { defaults: GoalTask; wizar
   return <>
     <div data-wizard-step={wizard ? 2 : undefined}><EpisodeLengthField value={defaults.max_episode_steps} />
     <div className="form-columns">
-      <label>初始课程阶段<select name="curriculum-stage" value={stage} onChange={(event) => {
+      <label>{t("初始课程阶段")}<select name="curriculum-stage" value={stage} onChange={(event) => {
         const next = Number(event.target.value)
         setStage(next)
         setMaxStage((upper) => Math.max(next, upper))
       }}>
-        {stageLabels.map((label, index) => <option key={label} value={index + 1}>{index + 1} · {label}</option>)}
+        {stageLabels.map((label, index) => <option key={label} value={index + 1}>{index + 1} · {tr(label)}</option>)}
       </select></label>
-      <label>最高课程阶段<select name="curriculum-max-stage" value={maxStage} onChange={(event) => setMaxStage(Number(event.target.value))}>
-        {stageLabels.map((label, index) => <option key={label} value={index + 1} disabled={index + 1 < stage}>{index + 1} · {label}</option>)}
+      <label>{t("最高课程阶段")}<select name="curriculum-max-stage" value={maxStage} onChange={(event) => setMaxStage(Number(event.target.value))}>
+        {stageLabels.map((label, index) => <option key={label} value={index + 1} disabled={index + 1 < stage}>{index + 1} · {tr(label)}</option>)}
       </select></label>
     </div>
     <PositionRangeFields stages={defaults.stages} /></div>
     <details className="training-advanced goal-options" data-wizard-step={wizard ? 3 : undefined}>
-      <summary>到达判定与课程推进</summary>
+      <summary>{t("到达判定与课程推进")}</summary>
       <fieldset>
-        <legend>目标到达与持续悬停</legend>
+        <legend>{t("目标到达与持续悬停")}</legend>
         <div className="form-columns">{arrivalKeys.map((key) => <label key={key}>{arrivalFields[key]}
           <input type="number" name={`arrival-${key}`} min={0} step="any" defaultValue={defaults.arrival[key]} required />
         </label>)}</div>
       </fieldset>
       <fieldset>
-        <legend>课程推进条件</legend>
+        <legend>{t("课程推进条件")}</legend>
         <div className="form-columns">
           <label>{curriculumFields.success_threshold}<input type="number" name="curriculum-success_threshold" min={0.01} max={1} step="any" defaultValue={defaults.curriculum.success_threshold} required /></label>
           <label>{curriculumFields.window_episodes}<input type="number" name="curriculum-window_episodes" min={1} max={10000} step={1} defaultValue={defaults.curriculum.window_episodes} required /></label>

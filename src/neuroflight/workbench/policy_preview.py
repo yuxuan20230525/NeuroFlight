@@ -142,6 +142,12 @@ def _best_in_run(db, folder, config, *, frozen_task=False):
     return None
 
 
+def empty_registry(db):
+    # SQLite creates its file before the first transaction publishes the schema.
+    # A read-only preview must neither start a migration nor hide a damaged schema.
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone() is None
+
+
 def best_candidate(data_dir=None):
     """Never reconcile a worker, migrate a DB or accept a client-supplied file path."""
     root = training_data_directory(data_dir)
@@ -149,6 +155,8 @@ def best_candidate(data_dir=None):
     if not database.is_file():
         return None
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        if empty_registry(db):
+            return None
         runs = db.execute("""SELECT r.id, r.config FROM runs r
             LEFT JOIN run_metadata m ON r.id=m.run_id WHERE m.deleted_at IS NULL
             ORDER BY r.status IN ('running','starting','pausing','stopping') DESC, r.created_at DESC""").fetchall()

@@ -120,6 +120,7 @@ export const flightTitle = '统一 Actor · 悬停与长距离高速飞行'
 export const referenceFlightTitle = '统一 Actor · 30 维预判控制'
 
 export function unifiedFlightTitle(dimensions?: number) {
+  if (dimensions === 26 || dimensions === 27) return '统一 Actor · ' + dimensions + ' 维输入对照'
   return dimensions === 32 ? '统一 Actor · 32 维航向预判控制' : dimensions === 30 ? referenceFlightTitle : flightTitle
 }
 

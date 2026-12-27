@@ -4,6 +4,8 @@ import type { GateName, TrackingResults } from './trajectory.ts'
 import type { CurriculumProgress, EpisodeSample } from './trainingTaskV2.ts'
 
 type EpisodeResult = EpisodeScoring & TrackingResults & {
+  builtin_return?: number
+  custom_metrics?: Record<string, number>
   task_kind?: EpisodeSample['task_kind']
   yaw_mode?: EpisodeSample['yaw_mode']
   action_saturation_rate?: number | null

@@ -324,6 +324,7 @@ def train_managed(
     stable_arrival = config.get("ppo_training_recipe") == STABLE_ARRIVAL_PPO_RECIPE
 
     def make_env():
+        from .training_hooks import wrap
         if goal_task_v2 is not None:
             from .reference_ablation_env import make_position_yaw_environment
 
@@ -337,11 +338,11 @@ def train_managed(
                 except Exception:
                     physics.close()
                     raise
-            return _EpisodeMonitor(physics)
+            return _EpisodeMonitor(wrap(physics, config))
         if goal_task is not None:
             from neuroflight.envs.goal import GoalConditionedEnv
 
-            return _EpisodeMonitor(GoalConditionedEnv(configuration=resolved, task=goal_task))
+            return _EpisodeMonitor(wrap(GoalConditionedEnv(configuration=resolved, task=goal_task), config))
         return _EpisodeMonitor(HoverEnv(
             configuration=resolved, target_position_m=None if target_position == HOVER_TARGET_M else target_position,
             max_episode_steps=effective_episode_steps(config),

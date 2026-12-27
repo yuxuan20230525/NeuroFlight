@@ -1,0 +1,9 @@
+.model-export { min-width: 0; overflow-wrap: anywhere; }
+.model-export .typed-form { margin-top: 12px; }
+.model-export p { margin: 4px 0; color: var(--muted); line-height: 1.55; }
+.model-export section { padding: 14px; border-radius: 10px; background: var(--accent-wash); }
+.model-export section strong { color: var(--accent-ink); }
+.model-export section dl { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); }
+.model-export section dd { margin: 5px 0 0; font-family: var(--mono); }
+.model-export section button { margin-top: 8px; }
+.model-export select { text-overflow: ellipsis; max-width: 100%; }
